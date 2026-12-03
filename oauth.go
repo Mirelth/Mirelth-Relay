@@ -491,8 +491,9 @@ func (s *oauthSession) startPKCEFlow(port int) error {
 		_, _ = fmt.Fprint(w, "<html><body style='font-family:sans-serif;padding:24px'><h2>授权成功</h2><p>已将订阅凭证安全导入 Relay 账号池，您可以关闭此窗口返回 Relay。</p></body></html>")
 	})
 
-	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = s.srv.Serve(ln) }()
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	s.srv = srv
+	go func() { _ = srv.Serve(ln) }()
 	return nil
 }
 

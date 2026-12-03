@@ -64,8 +64,9 @@ func (g *Gateway) Start() error {
 			continue
 		}
 		g.ln, g.port = ln, base+i
-		g.srv = &http.Server{Handler: g, ReadHeaderTimeout: 15 * time.Second}
-		go func() { _ = g.srv.Serve(ln) }()
+		srv := &http.Server{Handler: g, ReadHeaderTimeout: 15 * time.Second}
+		g.srv = srv
+		go func() { _ = srv.Serve(ln) }()
 		return nil
 	}
 	return fmt.Errorf("127.0.0.1:%d 起的 10 个端口都被占用", base)
