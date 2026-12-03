@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	goruntime "runtime"
 	"strconv"
@@ -29,22 +31,64 @@ func notifyThrottled(title, message string) {
 	systemNotify(title, message)
 }
 
-// 跨平台系统通知：macOS 用 osascript，Linux 用 notify-send，Windows 用 PowerShell。
-func systemNotify(title, message string) {
-	var cmd *exec.Cmd
-	switch goruntime.GOOS {
+func sanitizeNotifyText(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) > 240 {
+		s = s[:240] + "…"
+	}
+	return strings.TrimSpace(s)
+}
+
+// buildNotifyCommand 构造跨平台通知命令。
+// 安全原则：用户/上游可控的 title 与 message 绝不拼入脚本源码字符串（避免 PowerShell/AppleScript 注入），
+// 而是通过 argv 或环境变量作为纯数据传入固定脚本。
+func buildNotifyCommand(goos, title, message string) (name string, args []string, extraEnv []string) {
+	title = sanitizeNotifyText(title)
+	message = sanitizeNotifyText(message)
+	switch goos {
 	case "darwin":
-		script := fmt.Sprintf(`display notification %q with title %q`, message, title)
-		cmd = exec.Command("osascript", "-e", script)
+		return "osascript", []string{
+			"-e", "on run argv",
+			"-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+			"-e", "end run",
+			"--", message, title,
+		}, nil
 	case "linux":
-		cmd = exec.Command("notify-send", title, message)
+		return "notify-send", []string{"--", title, message}, nil
 	case "windows":
-		script := fmt.Sprintf(`Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show(%q, %q)`, message, title)
-		cmd = exec.Command("powershell", "-NoProfile", "-Command", script)
+		// 固定脚本仅读取环境变量作为字符串，不执行任何插值；使用非阻塞托盘气球提示替代模态 MessageBox。
+		const psScript = `Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; ` +
+			`$n = New-Object System.Windows.Forms.NotifyIcon; ` +
+			`$n.Icon = [System.Drawing.SystemIcons]::Information; ` +
+			`$n.Visible = $true; ` +
+			`$n.ShowBalloonTip(5000, $env:RELAY_NOTIFY_TITLE, $env:RELAY_NOTIFY_MSG, [System.Windows.Forms.ToolTipIcon]::Info); ` +
+			`Start-Sleep -Seconds 6; $n.Dispose()`
+		return "powershell", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript}, []string{
+			"RELAY_NOTIFY_TITLE=" + title,
+			"RELAY_NOTIFY_MSG=" + message,
+		}
 	default:
+		return "", nil, nil
+	}
+}
+
+// 跨平台系统通知：macOS 用 osascript argv，Linux 用 notify-send，Windows 用环境变量传参的非阻塞气球提示。
+func systemNotify(title, message string) {
+	name, args, extraEnv := buildNotifyCommand(goruntime.GOOS, title, message)
+	if name == "" {
 		return
 	}
-	_ = cmd.Start()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, name, args...)
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
+		}
+		_ = cmd.Run()
+	}()
 }
 
 type UpdateInfo struct {
@@ -61,9 +105,47 @@ type UpdateInfo struct {
 
 func (a *App) CheckUpdate() string { return toJSON(a.checkUpdate(false)) }
 
+// mergeUpdateDownloads 同时兼容 downloads（macArm/macIntel/win/linux）与 assets（darwin-arm64/darwin-x64/win-x64/linux-x64）。
+func mergeUpdateDownloads(downloads, assets map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range downloads {
+		if strings.TrimSpace(v) != "" {
+			out[k] = strings.TrimSpace(v)
+		}
+	}
+	aliasMap := map[string]string{
+		"darwin-arm64": "macArm",
+		"darwin-amd64": "macIntel",
+		"darwin-x64":   "macIntel",
+		"win-x64":      "win",
+		"windows-x64":  "win",
+		"windows-amd64": "win",
+		"linux-x64":    "linux",
+		"linux-amd64":  "linux",
+	}
+	for k, v := range assets {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		key := k
+		if mapped, ok := aliasMap[strings.ToLower(k)]; ok {
+			key = mapped
+		}
+		if out[key] == "" {
+			out[key] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (a *App) checkUpdate(emit bool) UpdateInfo {
 	info := UpdateInfo{Current: appVersion, CheckedAt: time.Now().Format(time.RFC3339)}
-	url := a.cfg.UpdateURL
+	cfg := a.configSnapshot()
+	url := cfg.UpdateURL
 	if url == "" {
 		url = defaultUpdateURL
 	}
@@ -83,6 +165,7 @@ func (a *App) checkUpdate(emit bool) UpdateInfo {
 		Notes       string            `json:"notes"`
 		PublishedAt string            `json:"publishedAt"`
 		Downloads   map[string]string `json:"downloads"`
+		Assets      map[string]string `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&feed); err != nil {
 		info.Error = err.Error()
@@ -91,7 +174,7 @@ func (a *App) checkUpdate(emit bool) UpdateInfo {
 	info.Latest = feed.Version
 	info.Notes = feed.Notes
 	info.PublishedAt = feed.PublishedAt
-	info.Downloads = feed.Downloads
+	info.Downloads = mergeUpdateDownloads(feed.Downloads, feed.Assets)
 	info.UpdateAvailable = newerVersion(feed.Version, appVersion)
 	info.HasUpdate = info.UpdateAvailable
 	if emit && info.HasUpdate && a.ctx != nil {

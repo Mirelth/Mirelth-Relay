@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Plus, Scale, Trash2 } from 'lucide-react'
 import type { AgentConstraint, ConstraintAction, ConstraintType } from '@shared/task-types'
-import type { GwGatewayView } from '@shared/types'
+import type { GwGatewayView, ViolationRecord } from '@shared/types'
 import { relativeTime } from '../lib/format'
 
 const TYPE_META: Record<ConstraintType, { label: string }> = {
@@ -244,6 +244,7 @@ function describeConfig(c: AgentConstraint): string {
 
 export default function Rules(): React.JSX.Element {
   const [constraints, setConstraints] = useState<AgentConstraint[]>([])
+  const [violations, setViolations] = useState<ViolationRecord[]>([])
   const [gw, setGw] = useState<GwGatewayView | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -251,9 +252,14 @@ export default function Rules(): React.JSX.Element {
 
   const reload = useCallback(async (): Promise<void> => {
     try {
-      const [list, g] = await Promise.all([window.api.constraintsList(), window.api.gwGet()])
+      const [list, g, v] = await Promise.all([
+        window.api.constraintsList(),
+        window.api.gwGet(),
+        window.api.constraintsViolations(30)
+      ])
       setConstraints(list || [])
       setGw(g)
+      setViolations(v || [])
       setError('')
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -284,8 +290,8 @@ export default function Rules(): React.JSX.Element {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div className="text-sm" style={{ color: 'var(--muted)' }}>
-          对执行模型的约束：任务执行前会校验，<b>阻止</b>级别不满足时子任务直接失败，<b>警告</b>
-          级别提示后继续。
+          对执行模型与网关流量的实时约束：任务执行及网关请求前均会校验，<b>阻止</b>级别直接拦截（HTTP 403 / 子任务失败），<b>警告</b>
+          级别记入拦截日志并放行。
         </div>
         <button className="btn btn-primary" onClick={() => setShowCreate(true)}>
           <Plus size={14} />
@@ -386,6 +392,68 @@ export default function Rules(): React.JSX.Element {
           })}
         </div>
       )}
+
+      <div className="card overflow-hidden">
+        <div
+          className="flex items-center justify-between border-b px-4 py-3 text-sm font-medium"
+          style={{ borderColor: 'var(--border)' }}
+        >
+          <span>网关实时约束拦截记录</span>
+          <span className="text-xs font-normal" style={{ color: 'var(--muted)' }}>
+            最近 {violations.length} 条
+          </span>
+        </div>
+        {violations.length === 0 ? (
+          <div className="p-6 text-center text-xs" style={{ color: 'var(--muted)' }}>
+            暂无拦截或告警记录
+          </div>
+        ) : (
+          <table className="w-full text-xs">
+            <thead>
+              <tr
+                className="border-b text-left"
+                style={{ borderColor: 'var(--border)', color: 'var(--muted)' }}
+              >
+                <th className="px-4 py-2">时间</th>
+                <th className="px-4 py-2">调用方</th>
+                <th className="px-4 py-2">模型</th>
+                <th className="px-4 py-2">规则类型</th>
+                <th className="px-4 py-2">动作</th>
+                <th className="px-4 py-2">详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              {violations.map((v) => (
+                <tr key={v.id} className="border-b" style={{ borderColor: 'var(--border)' }}>
+                  <td className="px-4 py-2" style={{ color: 'var(--muted)' }}>
+                    {relativeTime(new Date(v.ts).toISOString())}
+                  </td>
+                  <td className="px-4 py-2 font-medium">{v.agent || '*'}</td>
+                  <td className="px-4 py-2 font-mono">{v.model || '—'}</td>
+                  <td className="px-4 py-2">{TYPE_META[v.type as ConstraintType]?.label || v.type}</td>
+                  <td className="px-4 py-2">
+                    <span
+                      className="badge"
+                      style={{
+                        color: v.action === 'block' ? 'var(--bad)' : 'var(--warn)',
+                        background:
+                          v.action === 'block'
+                            ? 'color-mix(in srgb, var(--bad) 15%, transparent)'
+                            : 'color-mix(in srgb, var(--warn) 15%, transparent)'
+                      }}
+                    >
+                      {v.action === 'block' ? '已阻止' : '告警放行'}
+                    </span>
+                  </td>
+                  <td className="px-4 py-2" style={{ color: 'var(--muted)' }}>
+                    {v.message}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
     </div>
   )
 }

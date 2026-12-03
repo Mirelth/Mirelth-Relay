@@ -12,25 +12,31 @@ const traceRetention = 7 * 24 * time.Hour
 
 // TraceRequest 是一条被观测的网关请求：一次请求可能在多个账号上尝试过。
 type TraceRequest struct {
-	ID           string    `json:"id"`
-	TS           int64     `json:"ts"`
-	Endpoint     string    `json:"endpoint"`
-	Agent        string    `json:"agent"`
-	Model        string    `json:"model"`
-	Status       int       `json:"status"`
-	MS           int64     `json:"ms"`
-	Tries        int       `json:"tries"`
-	TTFTMS       int64     `json:"ttftMs"`
-	FirstByteMS  int64     `json:"firstByteMs"`
-	FlowMS       int64     `json:"flowMs"`
-	InputTokens  int64     `json:"inputTokens"`
-	OutputTokens int64     `json:"outputTokens"`
-	CacheRead    int64     `json:"cacheRead"`
-	CacheWrite   int64     `json:"cacheWrite"`
-	Reasoning    int64     `json:"reasoning"`
-	UpBytes      int64     `json:"upBytes"`
-	Error        string    `json:"error,omitempty"`
-	Attempts     []Attempt `json:"attempts"`
+	ID             string    `json:"id"`
+	TS             int64     `json:"ts"`
+	Endpoint       string    `json:"endpoint"`
+	Agent          string    `json:"agent"`
+	Model          string    `json:"model"`
+	Protocol       string    `json:"protocol,omitempty"`
+	Group          string    `json:"group,omitempty"`
+	UpstreamModel  string    `json:"upstreamModel,omitempty"`
+	AffinityHit    bool      `json:"affinityHit,omitempty"`
+	PrivacyMasks   int       `json:"privacyMasks,omitempty"`
+	ConstraintNote string    `json:"constraintNote,omitempty"`
+	Status         int       `json:"status"`
+	MS             int64     `json:"ms"`
+	Tries          int       `json:"tries"`
+	TTFTMS         int64     `json:"ttftMs"`
+	FirstByteMS    int64     `json:"firstByteMs"`
+	FlowMS         int64     `json:"flowMs"`
+	InputTokens    int64     `json:"inputTokens"`
+	OutputTokens   int64     `json:"outputTokens"`
+	CacheRead      int64     `json:"cacheRead"`
+	CacheWrite     int64     `json:"cacheWrite"`
+	Reasoning      int64     `json:"reasoning"`
+	UpBytes        int64     `json:"upBytes"`
+	Error          string    `json:"error,omitempty"`
+	Attempts       []Attempt `json:"attempts"`
 }
 
 // TraceStats 是观测页顶部的窗口指标。

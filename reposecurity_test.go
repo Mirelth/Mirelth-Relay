@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -315,6 +316,22 @@ func semgrepExtra(severity, lines, kind, advice string, secret bool) SemgrepExtr
 func fakeSemgrep(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+	fakeKey := fakeSecret("AI"+"za", 35)
+	if runtime.GOOS == "windows" {
+		script := filepath.Join(dir, "semgrep.cmd")
+		cmdBody := "@echo off\r\n" +
+			"if \"%1\"==\"--version\" (\r\n" +
+			"  echo 1.99.0\r\n" +
+			"  exit /b 0\r\n" +
+			")\r\n" +
+			"for %%A in (%*) do set \"LAST=%%~A\"\r\n" +
+			"set \"LAST=%LAST:\\=/%\"\r\n" +
+			"echo {\"results\":[{\"check_id\":\"js-eval-dynamic\",\"path\":\"%LAST%/app.js\",\"start\":{\"line\":1,\"col\":10},\"extra\":{\"message\":\"eval\",\"severity\":\"WARNING\",\"lines\":\"return eval(code)\",\"metadata\":{\"kind\":\"eval\",\"advice\":\"JSON.parse\"}}},{\"check_id\":\"secret-google-api-key\",\"path\":\"%LAST%/key.txt\",\"start\":{\"line\":3,\"col\":1},\"extra\":{\"message\":\"secret\",\"severity\":\"ERROR\",\"lines\":\"key = " + fakeKey + "\",\"metadata\":{\"kind\":\"secret\",\"advice\":\"rotate\",\"secret\":true}}}]}\r\n"
+		if err := os.WriteFile(script, []byte(cmdBody), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
 	script := filepath.Join(dir, "semgrep")
 	body := `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "1.99.0"; exit 0; fi
@@ -330,7 +347,7 @@ cat <<JSON
 ]}
 JSON
 `
-	body = strings.ReplaceAll(body, "__FAKE_GOOGLE_KEY__", fakeSecret("AI"+"za", 35))
+	body = strings.ReplaceAll(body, "__FAKE_GOOGLE_KEY__", fakeKey)
 	if err := os.WriteFile(script, []byte(body), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +357,7 @@ JSON
 func TestRunSemgrepScanParsesFakeEngine(t *testing.T) {
 	home := fakeHome(t)
 	binDir := fakeSemgrep(t)
-	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("HOME", home)
 
 	outcome := runSemgrepScan(t.TempDir())
@@ -360,7 +377,7 @@ func TestRepoSecurityScanMergesSemgrepFindings(t *testing.T) {
 	mkfile(t, filepath.Join(repo, "app.js"), "function run(code) { return eval(code) }\n")
 	mkfile(t, filepath.Join(repo, "key.txt"), "line1\ngoogle = "+fakeSecret("AI"+"za", 35)+"\n")
 
-	t.Setenv("PATH", fakeSemgrep(t)+":/usr/bin:/bin")
+	t.Setenv("PATH", fakeSemgrep(t)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	res, err := runRepoSecurityScan(repo)
 	if err != nil {

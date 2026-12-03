@@ -72,19 +72,38 @@ func (e *allFailedError) Error() string {
 	return fmt.Sprintf("all upstreams failed for model %s (%s)", e.model, strings.Join(parts, "; "))
 }
 
+var liveTokenResolver func(sourceID string) (string, int64, bool)
+
 // committed 是一次已提交的尝试：响应头已判定为可用，body 还没交给客户端。
 // cancel 与并发名额的归属一并移交，由调用方在读完后释放。
 type committed struct {
-	resp   *http.Response
-	up     *Upstream
-	cancel context.CancelFunc
-	trace  Attempt
+	resp        *http.Response
+	up          *Upstream
+	targetModel string
+	group       string
+	affinityHit bool
+	cancel      context.CancelFunc
+	trace       Attempt
+}
+
+type dispatchOpts struct {
+	IngressProto   Protocol
+	SessionKey     string
+	TodayByAccount map[string]AccountDailyUsage
+	ForceReencode  bool
+	ExtraHeaders   http.Header
 }
 
 // dispatch 按候选顺序尝试上游，只在「拿到可用的响应头」时返回。
 // 关键约束：在 commit 之前不向客户端写任何字节，所以换账号对调用方完全透明。
 func (g *Gateway) dispatch(r *http.Request, cfg *Config, model string, payload map[string]any, stream bool) (*committed, []Attempt, error) {
-	cands := g.router.Candidates(cfg, model)
+	canon := decodeOpenAIChatRequest(payload)
+	canon.Stream = stream
+	return g.dispatchProto(r, cfg, model, canon, payload, dispatchOpts{IngressProto: ProtoOpenAIChat})
+}
+
+func (g *Gateway) dispatchProto(r *http.Request, cfg *Config, model string, canon CanonicalRequest, rawPayload map[string]any, opts dispatchOpts) (*committed, []Attempt, error) {
+	cands, groupName, affinityHit := g.router.ResolveCandidates(cfg, model, opts.SessionKey, opts.TodayByAccount)
 	if len(cands) == 0 {
 		return nil, nil, errNoUpstream
 	}
@@ -96,8 +115,18 @@ func (g *Gateway) dispatch(r *http.Request, cfg *Config, model string, payload m
 		if tries >= maxTriesPerRequest || time.Now().After(deadline) {
 			break
 		}
-		up := cand.Account
-		rec := Attempt{Account: up.ID, AccountName: up.Name, Model: model}
+		upCopy := *cand.Account
+		up := &upCopy
+		if up.AuthSource != "" && liveTokenResolver != nil {
+			if tok, exp, ok := liveTokenResolver(up.AuthSource); ok && tok != "" {
+				up.APIKey = tok
+				if exp > 0 {
+					up.AuthExpiresAt = exp
+				}
+			}
+		}
+		targetModel := firstNonEmpty(cand.TargetModel, model)
+		rec := Attempt{Account: up.ID, AccountName: up.Name, Model: targetModel}
 
 		if !g.router.TryAcquire(up.ID, up.MaxConcurrent) {
 			rec.Skipped = true
@@ -109,7 +138,11 @@ func (g *Gateway) dispatch(r *http.Request, cfg *Config, model string, payload m
 		rec.Index = tries
 
 		ctx, cancel := context.WithCancel(r.Context())
-		req, err := buildUpstreamRequest(ctx, up, payload, stream)
+		rawForBuild := rawPayload
+		if opts.ForceReencode {
+			rawForBuild = nil
+		}
+		req, err := buildUpstreamRequestWithHeaders(ctx, up, opts.IngressProto, canon, rawForBuild, targetModel, opts.ExtraHeaders)
 		if err != nil {
 			cancel()
 			g.router.Release(up.ID)
@@ -134,10 +167,22 @@ func (g *Gateway) dispatch(r *http.Request, cfg *Config, model string, payload m
 			continue
 		}
 
+		g.router.RecordRateLimitHeaders(up.ID, resp.Header)
 		rec.Status = resp.StatusCode
 		switch ClassifyStatus(resp.StatusCode) {
 		case ClassSuccess:
-			return &committed{resp: resp, up: up, cancel: cancel, trace: rec}, attempts, nil
+			if cfg.SessionAffinity && opts.SessionKey != "" {
+				ttl := time.Duration(cfg.AffinityTTLSec) * time.Second
+				if ttl <= 0 {
+					ttl = 30 * time.Minute
+				}
+				g.router.SetAffinity(opts.SessionKey, model, up.ID, ttl)
+			}
+			return &committed{
+				resp: resp, up: up, targetModel: targetModel,
+				group: groupName, affinityHit: affinityHit && tries == 1,
+				cancel: cancel, trace: rec,
+			}, attempts, nil
 		case ClassGiveUp:
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			_ = resp.Body.Close()
@@ -153,7 +198,7 @@ func (g *Gateway) dispatch(r *http.Request, cfg *Config, model string, payload m
 			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 			rec.RetryAfterMS = millis(retryAfter)
 			rec.Error = strings.TrimSpace(http.StatusText(resp.StatusCode))
-			rec.CooldownMS = millis(g.router.Failed(up.ID, model, resp.StatusCode, retryAfter, rec.Error))
+			rec.CooldownMS = millis(g.router.Failed(up.ID, targetModel, resp.StatusCode, retryAfter, rec.Error))
 			attempts = append(attempts, rec)
 		}
 	}

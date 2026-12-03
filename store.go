@@ -16,6 +16,7 @@ type UsageRow struct {
 	TS           int64   `json:"ts"`
 	Model        string  `json:"model"`
 	Source       string  `json:"source"`
+	AccountID    string  `json:"accountId,omitempty"`
 	InputTokens  int64   `json:"inputTokens"`
 	OutputTokens int64   `json:"outputTokens"`
 	CacheRead    int64   `json:"cacheRead"`
@@ -26,6 +27,22 @@ type UsageRow struct {
 	Estimated    bool    `json:"estimated"`
 	Status       string  `json:"status"`
 	LatencyMS    int64   `json:"latencyMs"`
+}
+
+type AccountDailyUsage struct {
+	Tokens  int64   `json:"tokens"`
+	CostUSD float64 `json:"costUsd"`
+}
+
+type ViolationRecord struct {
+	ID        int64  `json:"id"`
+	TS        int64  `json:"ts"`
+	Agent     string `json:"agent"`
+	Model     string `json:"model"`
+	RuleID    string `json:"ruleId"`
+	Type      string `json:"type"`
+	Action    string `json:"action"`
+	Message   string `json:"message"`
 }
 
 func (u UsageRow) Total() int64 {
@@ -50,7 +67,10 @@ func openStoreAt(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
 	if _, err = db.Exec(`pragma journal_mode = WAL;
+pragma busy_timeout = 5000;
+pragma synchronous = NORMAL;
 create table if not exists gw_usage (
   request_id text primary key,
   ts integer not null,
@@ -105,9 +125,38 @@ create table if not exists gw_attempt (
   skipped integer default 0,
   primary key (req_id, idx)
 );
-create index if not exists idx_gw_attempt_ts on gw_attempt(ts);`); err != nil {
+create index if not exists idx_gw_attempt_ts on gw_attempt(ts);
+create table if not exists gw_violation (
+  id integer primary key autoincrement,
+  ts integer not null,
+  agent text,
+  model text,
+  rule_id text,
+  type text,
+  action text,
+  message text
+);
+create index if not exists idx_gw_violation_ts on gw_violation(ts);
+create table if not exists relay_memory (
+  key text primary key,
+  value text not null,
+  tags text default '',
+  updated_at integer not null
+);`); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// 幂等列迁移，兼容已有 relay.db。
+	for _, stmt := range []string{
+		`alter table gw_usage add column account_id text default ''`,
+		`alter table gw_request add column protocol text default ''`,
+		`alter table gw_request add column route_group text default ''`,
+		`alter table gw_request add column upstream_model text default ''`,
+		`alter table gw_request add column affinity_hit integer default 0`,
+		`alter table gw_request add column privacy_masks integer default 0`,
+		`alter table gw_request add column constraint_note text default ''`,
+	} {
+		_, _ = db.Exec(stmt)
 	}
 	if err := createScanSchema(db); err != nil {
 		db.Close()
@@ -120,9 +169,9 @@ func (s *Store) Insert(u UsageRow) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.Exec(`insert or ignore into gw_usage
-(request_id, ts, model, source, input_tokens, output_tokens, cache_read, cache_write, reasoning, requests, cost_usd, estimated, status, latency_ms)
-values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		u.RequestID, u.TS, u.Model, u.Source, u.InputTokens, u.OutputTokens,
+(request_id, ts, model, source, account_id, input_tokens, output_tokens, cache_read, cache_write, reasoning, requests, cost_usd, estimated, status, latency_ms)
+values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		u.RequestID, u.TS, u.Model, u.Source, u.AccountID, u.InputTokens, u.OutputTokens,
 		u.CacheRead, u.CacheWrite, u.Reasoning, u.Requests, u.CostUSD,
 		boolInt(u.Estimated), u.Status, u.LatencyMS)
 	return err
@@ -151,6 +200,8 @@ from gw_usage where ts >= ? order by ts desc`, since)
 }
 
 func (s *Store) query(sqlText string, args ...any) ([]UsageRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	rows, err := s.db.Query(sqlText, args...)
 	if err != nil {
 		return nil, err
@@ -185,11 +236,14 @@ func (s *Store) InsertTrace(t TraceRequest) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`insert or replace into gw_request
-(id, ts, endpoint, agent, model, status, ms, tries, ttft_ms, first_byte_ms, flow_ms,
+(id, ts, endpoint, agent, model, protocol, route_group, upstream_model, affinity_hit, privacy_masks, constraint_note,
+ status, ms, tries, ttft_ms, first_byte_ms, flow_ms,
  input_tokens, output_tokens, cache_read, cache_write, reasoning, up_bytes, error)
-values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		t.ID, t.TS, t.Endpoint, t.Agent, t.Model, t.Status, t.MS, t.Tries, t.TTFTMS,
-		t.FirstByteMS, t.FlowMS, t.InputTokens, t.OutputTokens, t.CacheRead, t.CacheWrite,
+values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.ID, t.TS, t.Endpoint, t.Agent, t.Model, t.Protocol, t.Group, t.UpstreamModel,
+		boolInt(t.AffinityHit), t.PrivacyMasks, t.ConstraintNote,
+		t.Status, t.MS, t.Tries, t.TTFTMS, t.FirstByteMS, t.FlowMS,
+		t.InputTokens, t.OutputTokens, t.CacheRead, t.CacheWrite,
 		t.Reasoning, t.UpBytes, t.Error); err != nil {
 		return err
 	}
@@ -220,8 +274,10 @@ func (s *Store) RecentTraces(limit int) ([]TraceRequest, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.db.Query(`select id, ts, endpoint, agent, model, status, ms, tries, ttft_ms,
-first_byte_ms, flow_ms, input_tokens, output_tokens, cache_read, cache_write, reasoning, up_bytes, error
+	rows, err := s.db.Query(`select id, ts, endpoint, agent, model,
+coalesce(protocol,''), coalesce(route_group,''), coalesce(upstream_model,''),
+coalesce(affinity_hit,0), coalesce(privacy_masks,0), coalesce(constraint_note,''),
+status, ms, tries, ttft_ms, first_byte_ms, flow_ms, input_tokens, output_tokens, cache_read, cache_write, reasoning, up_bytes, error
 from gw_request order by ts desc limit ?`, limit)
 	if err != nil {
 		return nil, err
@@ -230,11 +286,14 @@ from gw_request order by ts desc limit ?`, limit)
 	out := []TraceRequest{}
 	for rows.Next() {
 		var t TraceRequest
-		if err := rows.Scan(&t.ID, &t.TS, &t.Endpoint, &t.Agent, &t.Model, &t.Status, &t.MS, &t.Tries,
-			&t.TTFTMS, &t.FirstByteMS, &t.FlowMS, &t.InputTokens, &t.OutputTokens, &t.CacheRead,
-			&t.CacheWrite, &t.Reasoning, &t.UpBytes, &t.Error); err != nil {
+		var aff int
+		if err := rows.Scan(&t.ID, &t.TS, &t.Endpoint, &t.Agent, &t.Model,
+			&t.Protocol, &t.Group, &t.UpstreamModel, &aff, &t.PrivacyMasks, &t.ConstraintNote,
+			&t.Status, &t.MS, &t.Tries, &t.TTFTMS, &t.FirstByteMS, &t.FlowMS,
+			&t.InputTokens, &t.OutputTokens, &t.CacheRead, &t.CacheWrite, &t.Reasoning, &t.UpBytes, &t.Error); err != nil {
 			return nil, err
 		}
+		t.AffinityHit = aff == 1
 		t.Attempts = []Attempt{}
 		out = append(out, t)
 	}
@@ -331,5 +390,139 @@ func (s *Store) pruneLocked(before int64) error {
 		return err
 	}
 	_, err := s.db.Exec(`delete from gw_request where ts < ?`, before)
+	return err
+}
+
+// TodayUsageSummary 返回今日匹配模型或调用方的 token 总量与成本（USD）。
+// key 为空或 "*" 时统计今日全部网关请求。
+func (s *Store) TodayUsageSummary(key string) (int64, float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	today := startOfDay().UnixMilli()
+	var row *sql.Row
+	if key == "" || key == "*" {
+		row = s.db.QueryRow(`select coalesce(sum(input_tokens+output_tokens+cache_read+cache_write+reasoning),0),
+coalesce(sum(cost_usd),0) from gw_usage where ts >= ?`, today)
+	} else {
+		row = s.db.QueryRow(`select coalesce(sum(input_tokens+output_tokens+cache_read+cache_write+reasoning),0),
+coalesce(sum(cost_usd),0) from gw_usage where ts >= ? and (model = ? or source = ?)`, today, key, key)
+	}
+	var tokens int64
+	var cost float64
+	_ = row.Scan(&tokens, &cost)
+	return tokens, cost
+}
+
+// TodayUsageByAccount 按账号聚合今日用量与成本（供额度感知路由使用）。
+func (s *Store) TodayUsageByAccount() map[string]AccountDailyUsage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]AccountDailyUsage{}
+	today := startOfDay().UnixMilli()
+	rows, err := s.db.Query(`select account_id,
+coalesce(sum(input_tokens+output_tokens+cache_read+cache_write+reasoning),0),
+coalesce(sum(cost_usd),0) from gw_usage where ts >= ? and account_id != '' group by account_id`, today)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var u AccountDailyUsage
+		if rows.Scan(&id, &u.Tokens, &u.CostUSD) == nil {
+			out[id] = u
+		}
+	}
+	return out
+}
+
+func (s *Store) InsertViolation(v ViolationRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`insert into gw_violation (ts, agent, model, rule_id, type, action, message) values (?,?,?,?,?,?,?)`,
+		v.TS, v.Agent, v.Model, v.RuleID, v.Type, v.Action, v.Message)
+	return err
+}
+
+func (s *Store) RecentViolations(limit int) ([]ViolationRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`select id, ts, agent, model, rule_id, type, action, message
+from gw_violation order by ts desc, id desc limit ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ViolationRecord{}
+	for rows.Next() {
+		var v ViolationRecord
+		if err := rows.Scan(&v.ID, &v.TS, &v.Agent, &v.Model, &v.RuleID, &v.Type, &v.Action, &v.Message); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+type MemoryEntry struct {
+	Key       string `json:"key"`
+	Value     string `json:"value"`
+	Tags      string `json:"tags,omitempty"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+func (s *Store) MemoryPut(key, value, tags string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`insert or replace into relay_memory (key, value, tags, updated_at) values (?,?,?,?)`,
+		key, value, tags, time.Now().UnixMilli())
+	return err
+}
+
+func (s *Store) MemoryGet(key string) (*MemoryEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := s.db.QueryRow(`select key, value, tags, updated_at from relay_memory where key = ?`, key)
+	var m MemoryEntry
+	if err := row.Scan(&m.Key, &m.Value, &m.Tags, &m.UpdatedAt); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func (s *Store) MemoryList(prefix string) ([]MemoryEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if prefix != "" {
+		rows, err = s.db.Query(`select key, value, tags, updated_at from relay_memory where key like ? order by updated_at desc limit 200`, prefix+"%")
+	} else {
+		rows, err = s.db.Query(`select key, value, tags, updated_at from relay_memory order by updated_at desc limit 200`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MemoryEntry{}
+	for rows.Next() {
+		var m MemoryEntry
+		if err := rows.Scan(&m.Key, &m.Value, &m.Tags, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MemoryDelete(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`delete from relay_memory where key = ?`, key)
 	return err
 }

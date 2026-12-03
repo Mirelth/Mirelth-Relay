@@ -335,3 +335,66 @@ func TestGatewayDrillOnRealPort(t *testing.T) {
 		t.Fatalf("drill must leave one trace with two attempts: %+v", traces)
 	}
 }
+
+func TestFailoverRoutingGroupHeterogeneousFallbackAndAffinity(t *testing.T) {
+	var anthSeenModel string
+	anth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		anthSeenModel, _ = body["model"].(string)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = fmt.Fprint(w, `{"error":"rate limited"}`)
+	}))
+	t.Cleanup(anth.Close)
+
+	var oaiSeenModel string
+	oai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		oaiSeenModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"c1","model":"deepseek-chat","choices":[{"message":{"role":"assistant","content":"fallback ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`)
+	}))
+	t.Cleanup(oai.Close)
+
+	g, st, cfg, _ := failoverGateway(t,
+		Upstream{ID: "anth-1", Name: "Anthropic", Kind: "anthropic", BaseURL: anth.URL, Enabled: true, Weight: 10},
+		Upstream{ID: "ds-1", Name: "DeepSeek", Kind: "openai", BaseURL: oai.URL, Enabled: true, Weight: 1},
+	)
+	cfg.Groups = []RoutingGroup{{
+		ID: "daily", Name: "daily", Pattern: "group/daily", Strategy: "priority", Enabled: true,
+		Targets: []RouteTarget{
+			{AccountID: "anth-1", TargetModel: "claude-sonnet-4-5"},
+			{AccountID: "ds-1", TargetModel: "deepseek-chat"},
+		},
+	}}
+
+	req := chatRequest(cfg, `{"model":"group/daily","messages":[{"role":"user","content":"hi"}]}`)
+	req.Header.Set("X-Relay-Session", "s-abc")
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if anthSeenModel != "claude-sonnet-4-5" || oaiSeenModel != "deepseek-chat" {
+		t.Fatalf("mapped models wrong: anth=%q oai=%q", anthSeenModel, oaiSeenModel)
+	}
+	if rec.Header().Get("X-Relay-Group") != "daily" || rec.Header().Get("X-Relay-Upstream-Model") != "deepseek-chat" {
+		t.Fatalf("headers = %v", rec.Header())
+	}
+
+	// 第二次同会话请求应因亲和直接命中 ds-1 (attempts=1, affinity=hit)
+	req2 := chatRequest(cfg, `{"model":"group/daily","messages":[{"role":"user","content":"again"}]}`)
+	req2.Header.Set("X-Relay-Session", "s-abc")
+	rec2 := httptest.NewRecorder()
+	g.ServeHTTP(rec2, req2)
+	if rec2.Header().Get("X-Relay-Affinity") != "hit" || rec2.Header().Get("X-Relay-Attempts") != "1" {
+		t.Fatalf("expected affinity hit on second turn: %v", rec2.Header())
+	}
+
+	traces, _ := st.RecentTraces(5)
+	if len(traces) != 2 || traces[0].Group != "daily" || !traces[0].AffinityHit {
+		t.Fatalf("traces = %+v", traces)
+	}
+}

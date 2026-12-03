@@ -127,6 +127,17 @@ func TestProbeMCPStdio(t *testing.T) {
 	if _, detail := probeMCPStdio("~/server-bin"); !strings.Contains(detail, "命令存在") {
 		t.Fatalf("tilde expansion failed: %s", detail)
 	}
+	// 带空格与引号的路径
+	quotedBin := filepath.Join(dir, "space dir", "mcp-tool.exe")
+	if err := os.MkdirAll(filepath.Dir(quotedBin), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(quotedBin, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, detail := probeMCPStdio(`"` + quotedBin + `" --stdio`); !strings.Contains(detail, "命令存在") {
+		t.Fatalf("quoted path failed: %s", detail)
+	}
 }
 
 func mcpFixture(id, name, transport, endpoint string, enabled bool) AgentSnapshot {

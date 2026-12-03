@@ -278,6 +278,12 @@ func (a *App) getCommitDetail(commitID string) *CommitInfo {
 }
 
 func expandTilde(p string) string {
+	if p == "~" {
+		return homeDir()
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		return filepath.Join(homeDir(), filepath.FromSlash(p[2:]))
+	}
 	if strings.HasPrefix(p, "~") {
 		return homeDir() + strings.TrimPrefix(p, "~")
 	}

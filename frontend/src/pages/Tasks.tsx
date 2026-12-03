@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ListTodo, Play, Plus, RefreshCw, Scissors, Square } from 'lucide-react'
 import type { Task, SubTask, TaskStatus, CollaborationMode } from '@shared/task-types'
-import type { GwGatewayView } from '@shared/types'
+import type { GwGatewayView, QueueStatus } from '@shared/types'
 import { relativeTime } from '../lib/format'
 
 const STATUS_BADGE: Record<TaskStatus, { label: string; color: string }> = {
@@ -137,7 +137,7 @@ function TaskForm({
 export default function Tasks(): React.JSX.Element {
   const [tasks, setTasks] = useState<Task[]>([])
   const [gw, setGw] = useState<GwGatewayView | null>(null)
-  const [queue, setQueue] = useState<{ status: string; size: number } | null>(null)
+  const [queue, setQueue] = useState<QueueStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [showCreate, setShowCreate] = useState(false)
@@ -200,7 +200,7 @@ export default function Tasks(): React.JSX.Element {
           逐个执行。约束规则页可对执行模型设限。
         </div>
         <div className="flex items-center gap-2">
-          {queue && queue.status !== 'idle' && (
+          {queue && (queue.running || queue.paused || queue.pending > 0 || queue.processing) && (
             <span
               className="badge"
               style={{
@@ -208,18 +208,30 @@ export default function Tasks(): React.JSX.Element {
                 color: 'var(--accent)'
               }}
             >
-              队列{queue.status === 'running' ? '执行中' : '已暂停'} · {queue.size}
+              {queue.paused
+                ? '队列已暂停'
+                : queue.processing
+                  ? `执行中 (${queue.processing})`
+                  : queue.running
+                    ? '队列运行中'
+                    : '队列待命中'}{' '}
+              · 待执行 {queue.pending}
             </span>
           )}
-          {queue?.status === 'running' ? (
+          {queue?.paused || !queue?.running ? (
+            <button className="btn" onClick={() => void act(() => window.api.queueResume())}>
+              <Play size={13} />
+              启动/恢复队列
+            </button>
+          ) : (
             <button className="btn" onClick={() => void act(() => window.api.queuePause())}>
               <Square size={13} />
               暂停队列
             </button>
-          ) : (
-            <button className="btn" onClick={() => void act(() => window.api.queueResume())}>
-              <Play size={13} />
-              恢复队列
+          )}
+          {(queue?.pending ?? 0) > 0 && (
+            <button className="btn" onClick={() => void act(() => window.api.queueClear())}>
+              清空队列
             </button>
           )}
           <button className="btn btn-primary" onClick={() => setShowCreate(true)}>

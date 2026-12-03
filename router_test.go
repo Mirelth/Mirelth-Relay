@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
@@ -216,4 +217,57 @@ func ids(cands []Candidate) []string {
 		out = append(out, c.Account.ID)
 	}
 	return out
+}
+
+func TestResolveCandidatesGroupAffinityAndQuota(t *testing.T) {
+	r := testRouter(t, "")
+	cfg := accountsCfg(
+		Upstream{ID: "a1", Enabled: true, Models: []string{"claude-sonnet-4"}, QuotaLimitTokens: 1000, Weight: 5},
+		Upstream{ID: "a2", Enabled: true, Models: []string{"deepseek-chat"}, QuotaLimitTokens: 1000, Weight: 3},
+	)
+	cfg.SessionAffinity = true
+	cfg.Groups = []RoutingGroup{{
+		ID: "g1", Name: "coding", Pattern: "claude-*", Strategy: "quota-aware", Enabled: true,
+		Targets: []RouteTarget{
+			{AccountID: "a1", TargetModel: "claude-sonnet-4-2025"},
+			{AccountID: "a2", TargetModel: "deepseek-chat"},
+		},
+	}}
+
+	// 1. a1 已用 950/1000 tokens (QuotaLow), a2 用 100/1000 -> quota-aware 优先选 a2
+	daily := map[string]AccountDailyUsage{
+		"a1": {Tokens: 950},
+		"a2": {Tokens: 100},
+	}
+	cands, grp, aff := r.ResolveCandidates(cfg, "claude-sonnet", "sess-1", daily)
+	if grp != "coding" || aff || len(cands) != 2 {
+		t.Fatalf("cands=%+v grp=%q aff=%v", cands, grp, aff)
+	}
+	if cands[0].Account.ID != "a2" || cands[0].TargetModel != "deepseek-chat" {
+		t.Fatalf("quota-aware should pick a2 first, got %+v", cands[0])
+	}
+
+	// 2. 设置 sess-1 亲和到 a1 (未耗尽)，即使 a1 剩余比例低也应粘滞命中
+	r.SetAffinity("sess-1", "claude-sonnet", "a1", 10*time.Minute)
+	cands, _, aff = r.ResolveCandidates(cfg, "claude-sonnet", "sess-1", daily)
+	if !aff || cands[0].Account.ID != "a1" || cands[0].TargetModel != "claude-sonnet-4-2025" {
+		t.Fatalf("affinity should stick to a1, got aff=%v cands=%+v", aff, cands)
+	}
+
+	// 3. a1 额度耗尽 (1000/1000) -> 即使有亲和也必须切回健康的 a2
+	daily["a1"] = AccountDailyUsage{Tokens: 1000}
+	cands, _, aff = r.ResolveCandidates(cfg, "claude-sonnet", "sess-1", daily)
+	if aff || cands[0].Account.ID != "a2" || !cands[1].QuotaExhausted {
+		t.Fatalf("exhausted account must be demoted even with affinity: aff=%v cands=%+v", aff, cands)
+	}
+
+	// 4. 上游速率限制响应头更新
+	h := http.Header{}
+	h.Set("x-ratelimit-limit-tokens", "5000")
+	h.Set("x-ratelimit-remaining-tokens", "0")
+	r.RecordRateLimitHeaders("a2", h)
+	cands, _, _ = r.ResolveCandidates(cfg, "claude-sonnet", "sess-1", map[string]AccountDailyUsage{})
+	if cands[0].Account.ID != "a1" {
+		t.Fatalf("rate-limit exhausted a2 should demote behind healthy a1, got %+v", ids(cands))
+	}
 }

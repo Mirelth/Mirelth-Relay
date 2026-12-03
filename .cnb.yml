@@ -19,14 +19,15 @@ main:
                 go vet ./...
             - name: test
               script: |
-                go test ./...
+                go test -race ./...
         - name: 前端检查
           jobs:
-            - name: typecheck & build
+            - name: typecheck, test & build
               image: node:22
               script: |
                 cd frontend
                 npm ci --registry=https://registry.npmmirror.com
+                npm test
                 ./node_modules/.bin/tsc --noEmit -p tsconfig.json
                 ./node_modules/.bin/vite build
 
@@ -40,14 +41,15 @@ main:
             - name: vet & test
               script: |
                 go vet ./...
-                go test ./...
+                go test -race ./...
         - name: 前端检查
           jobs:
-            - name: typecheck
+            - name: typecheck & test
               image: node:22
               script: |
                 cd frontend
                 npm ci --registry=https://registry.npmmirror.com
+                npm test
                 ./node_modules/.bin/tsc --noEmit -p tsconfig.json
 
   tag_push:

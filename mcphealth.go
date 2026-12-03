@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -102,19 +104,37 @@ func listMCPHTTPTools(endpoint string) []McpTool {
 	return out
 }
 
+// splitCommandFirstToken 提取命令行第一个 token，兼容双引号/单引号路径（如 "C:\Program Files\node.exe"）。
+func splitCommandFirstToken(command string) string {
+	s := strings.TrimSpace(command)
+	if s == "" {
+		return ""
+	}
+	if q := s[0]; q == '"' || q == '\'' {
+		if end := strings.IndexByte(s[1:], q); end >= 0 {
+			return s[1 : 1+end]
+		}
+		return strings.Trim(s, `"'`)
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
 // probeMCPStdio 只做「命令是否存在」的判断，结果一律 unverified——没连上就不冒充在线。
 func probeMCPStdio(command string) (string, string) {
-	fields := strings.Fields(command)
-	if len(fields) == 0 {
+	bin := splitCommandFirstToken(command)
+	if bin == "" {
 		return "unverified", "无法识别的传输类型"
 	}
-	bin := fields[0]
-	if strings.HasPrefix(bin, "/") || strings.HasPrefix(bin, "~") {
-		path := bin
-		if strings.HasPrefix(path, "~") {
-			path = homeDir() + strings.TrimPrefix(path, "~")
-		}
-		if exists(path) {
+	if strings.HasPrefix(bin, "~") {
+		bin = homeDir() + strings.TrimPrefix(bin, "~")
+	}
+	if filepath.IsAbs(bin) || strings.HasPrefix(bin, "/") || filepath.VolumeName(bin) != "" ||
+		strings.ContainsRune(bin, os.PathSeparator) || strings.ContainsRune(bin, '/') {
+		if resolveBin(bin) != "" || exists(bin) {
 			return "unverified", "命令存在（stdio 未连接）"
 		}
 		return "unverified", "命令不存在"

@@ -30,9 +30,9 @@ func (s dshScanner) Meta() ScannerMeta {
 		Probes: []string{home},
 	}
 	if s.appTag != "" {
-		// 桌面版是绿色分发的 .app：/Applications、用户级目录或任意挂载卷里都可能
+		// 桌面版可能是 macOS .app 或 Windows DeepSeek Harness.exe
 		meta.InstallProbeResolver = func() []string {
-			paths := appPaths(dshDesktopApp)
+			paths := desktopAppPaths([]string{dshDesktopApp}, []string{"DeepSeek Harness/DeepSeek Harness.exe", "DSH/DeepSeek Harness.exe"})
 			if onVol := findAppOnVolumes(dshDesktopApp, 4); onVol != "" {
 				paths = append(paths, onVol)
 			}

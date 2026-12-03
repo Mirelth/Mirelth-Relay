@@ -4,22 +4,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"relay/internal/secretscan"
 )
 
 // 安全体检（只读）：从 Electron 的 src/main/security.ts 移植。
 // 检查智能体配置与常见凭证文件里的明文密钥与过宽权限；输出永不含完整密钥。
 
-type SecretHit struct {
-	Line   int    `json:"line"`
-	Masked string `json:"masked"`
-	Kind   string `json:"kind"`
-}
+type SecretHit = secretscan.SecretHit
 
 type SecurityFinding struct {
 	ID        string `json:"id"`
@@ -48,108 +45,15 @@ type CandidateFile struct {
 	AgentName string
 }
 
-type namedPattern struct {
-	kind string
-	re   *regexp.Regexp
-}
+var (
+	namedPatterns = secretscan.NamedPatterns
+	kvPattern     = secretscan.KVPattern
+)
 
-var namedPatterns = []namedPattern{
-	{"Anthropic 密钥", regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{16,}\b`)},
-	{"OpenAI 风格密钥", regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`)},
-	{"GitHub Token", regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`)},
-	{"GitHub 细粒度 Token", regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,}\b`)},
-	{"AWS AccessKey", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
-	{"阿里云 AccessKey", regexp.MustCompile(`\bLTAI[A-Za-z0-9]{12,22}\b`)},
-	{"Slack Token", regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)},
-	{"Google API Key", regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
-	{"Stripe 密钥", regexp.MustCompile(`\b[ps]k_(?:live|test)_[A-Za-z0-9]{20,}\b`)},
-	{"GitLab Token", regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
-}
-
-// kvPattern 抓 key: "value" / key = 'value' 形态，且键名本身暗示凭证。
-var kvPattern = regexp.MustCompile(`(?i)["']?(api[-_]?key|access[-_]?key|access[-_]?token|auth[-_]?token|secret[-_]?key|client[-_]?secret|private[-_]?token|password|passwd)["']?\s*[:=]\s*["']([^"']{16,})["']`)
-
-// placeholderPattern 排除示例值，避免把文档里的占位符报成泄露。
-var placeholderPattern = regexp.MustCompile(`(?i)(your[_-]|_?example|placeholder|changeme|dummy|test[-_]?key|x{4,}|\$\{|<[a-z_ ]*>|process\.env|redacted|•+|\*{4,})`)
-
-func looksSecret(v string) bool {
-	if placeholderPattern.MatchString(v) {
-		return false
-	}
-	hasDigit := strings.ContainsAny(v, "0123456789")
-	hasAlpha := strings.IndexFunc(v, func(r rune) bool {
-		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-	}) >= 0
-	return hasDigit && hasAlpha
-}
-
-// maskSecret 保留首尾 4 位，中间省略；短值整体掩盖。
-func maskSecret(v string) string {
-	if len(v) <= 10 {
-		return "••••••••"
-	}
-	return v[:4] + "……" + v[len(v)-4:]
-}
-
-// detectSecrets 扫描一段文本，返回命中行（行号 1 起），同一行同一片段只报一次。
-func detectSecrets(text string) []SecretHit {
-	hits := []SecretHit{}
-	seen := map[string]bool{}
-	push := func(h SecretHit) {
-		key := h.Kind + "|" + itoa(int64(h.Line)) + "|" + h.Masked
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		hits = append(hits, h)
-	}
-
-	for i, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		for _, p := range namedPatterns {
-			for _, m := range p.re.FindAllString(line, -1) {
-				push(SecretHit{Line: i + 1, Masked: maskSecret(m), Kind: p.kind})
-			}
-		}
-		for _, m := range kvPattern.FindAllStringSubmatch(line, -1) {
-			if len(m) < 3 || !looksSecret(m[2]) {
-				continue
-			}
-			push(SecretHit{
-				Line:   i + 1,
-				Masked: maskSecret(m[2]),
-				Kind:   "明文凭证（" + strings.ToLower(m[1]) + "）",
-			})
-		}
-	}
-	return hits
-}
-
-// maskSecretsInText 就地把文本里的密钥形态掩盖，用于第三方引擎（semgrep）返回的片段。
-func maskSecretsInText(text string) string {
-	out := text
-	for _, p := range namedPatterns {
-		out = p.re.ReplaceAllStringFunc(out, func(m string) string { return maskSecret(m) })
-	}
-	// KV 型只替换「值」那一段：值外侧还有引号，不能靠 TrimSuffix 拼。
-	// 用子匹配区间从后往前改，避免前面的替换把后面的偏移量打乱。
-	matches := kvPattern.FindAllStringSubmatchIndex(out, -1)
-	for i := len(matches) - 1; i >= 0; i-- {
-		m := matches[i]
-		if len(m) < 6 {
-			continue
-		}
-		valueStart, valueEnd := m[4], m[5]
-		if valueStart < 0 || valueEnd <= valueStart {
-			continue
-		}
-		value := out[valueStart:valueEnd]
-		if !looksSecret(value) {
-			continue
-		}
-		out = out[:valueStart] + maskSecret(value) + out[valueEnd:]
-	}
-	return out
-}
+func looksSecret(v string) bool             { return secretscan.LooksSecret(v) }
+func maskSecret(v string) string            { return secretscan.MaskSecret(v) }
+func detectSecrets(text string) []SecretHit { return secretscan.DetectSecrets(text) }
+func maskSecretsInText(text string) string  { return secretscan.MaskSecretsInText(text) }
 
 const maxSecurityFileBytes = 2 * 1024 * 1024
 
@@ -232,22 +136,24 @@ func runSecurityScan(agentFiles []CandidateFile) SecurityScanResult {
 			})
 		}
 
-		if perm&0002 != 0 {
-			seq++
-			result.Findings = append(result.Findings, SecurityFinding{
-				ID: "sec-" + itoa(int64(seq)), Severity: "high", Category: "loose-permissions",
-				AgentID: c.AgentID, AgentName: c.AgentName, Path: c.Path,
-				Kind: "任意用户可写", Snippet: "mode " + permOctal(perm),
-				Advice: "任何本机用户/进程都能篡改该文件，若为配置还可能导致命令注入。执行 chmod 600 收紧权限。",
-			})
-		} else if len(hits) > 0 && (perm&0004 != 0 || perm&0040 != 0) {
-			seq++
-			result.Findings = append(result.Findings, SecurityFinding{
-				ID: "sec-" + itoa(int64(seq)), Severity: "high", Category: "loose-permissions",
-				AgentID: c.AgentID, AgentName: c.AgentName, Path: c.Path,
-				Kind: "含明文密钥且权限过宽", Snippet: "mode " + permOctal(perm),
-				Advice: "该文件含明文密钥但组内/其他用户可读。执行 chmod 600 收紧权限。",
-			})
+		if goruntime.GOOS != "windows" {
+			if perm&0002 != 0 {
+				seq++
+				result.Findings = append(result.Findings, SecurityFinding{
+					ID: "sec-" + itoa(int64(seq)), Severity: "high", Category: "loose-permissions",
+					AgentID: c.AgentID, AgentName: c.AgentName, Path: c.Path,
+					Kind: "任意用户可写", Snippet: "mode " + permOctal(perm),
+					Advice: "任何本机用户/进程都能篡改该文件，若为配置还可能导致命令注入。执行 chmod 600 收紧权限。",
+				})
+			} else if len(hits) > 0 && (perm&0004 != 0 || perm&0040 != 0) {
+				seq++
+				result.Findings = append(result.Findings, SecurityFinding{
+					ID: "sec-" + itoa(int64(seq)), Severity: "high", Category: "loose-permissions",
+					AgentID: c.AgentID, AgentName: c.AgentName, Path: c.Path,
+					Kind: "含明文密钥且权限过宽", Snippet: "mode " + permOctal(perm),
+					Advice: "该文件含明文密钥但组内/其他用户可读。执行 chmod 600 收紧权限。",
+				})
+			}
 		}
 	}
 

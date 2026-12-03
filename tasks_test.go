@@ -2,9 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------- 约束 ----------
@@ -151,7 +155,16 @@ func TestTrustScoreMath(t *testing.T) {
 func TestFrictionPointsAreCappedAndFiltered(t *testing.T) {
 	fakeHome(t)
 	app := &App{}
-	for i := 0; i < 1005; i++ {
+	seed := make([]FrictionPoint, 0, 998)
+	for i := 0; i < 998; i++ {
+		seed = append(seed, FrictionPoint{
+			ID: "fp-" + itoa(int64(i)), AgentID: "zcode", Description: "boom", Category: "error",
+		})
+	}
+	if err := writeJSONList(frictionPointsPath(), seed); err != nil {
+		t.Fatal(err)
+	}
+	for i := 998; i < 1005; i++ {
 		recordFrictionPoint(FrictionPoint{
 			ID: "fp-" + itoa(int64(i)), AgentID: "zcode", Description: "boom", Category: "error",
 		})
@@ -161,6 +174,9 @@ func TestFrictionPointsAreCappedAndFiltered(t *testing.T) {
 	stored := readJSONList[FrictionPoint](frictionPointsPath())
 	if len(stored) != 1000 {
 		t.Fatalf("friction points should be capped at 1000, got %d", len(stored))
+	}
+	if stored[0].ID != "fp-6" || stored[len(stored)-1].ID != "fp-x" {
+		t.Fatalf("unexpected FIFO eviction: first=%s last=%s", stored[0].ID, stored[len(stored)-1].ID)
 	}
 
 	var stats struct {
@@ -415,4 +431,61 @@ func TestSyncConfigDefaultsAndPersist(t *testing.T) {
 	if out := app.TeamRepoSaveSyncConfig(`not json`); !strings.Contains(out, `"ok":false`) {
 		t.Fatalf("bad json = %s", out)
 	}
+}
+
+func TestQueueWorkerPersistsAndExecutesTasks(t *testing.T) {
+	fakeHome(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(toJSON(body["messages"]), "拆成") {
+			_, _ = fmt.Fprint(w, `{"id":"c1","model":"m","choices":[{"message":{"role":"assistant","content":"[\"step A\",\"step B\"]"}}],"usage":{"prompt_tokens":5,"completion_tokens":5}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"id":"c2","model":"m","choices":[{"message":{"role":"assistant","content":"done step"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	g, st, cfg, _ := failoverGateway(t, account("a", upstream.URL))
+	cfg.Port = 18895
+	if err := g.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(g.Stop)
+
+	app := &App{cfg: cfg, store: st, gw: g}
+	app.QueueClear()
+	app.startQueueWorker()
+	t.Cleanup(func() {
+		app.stopQueueWorker()
+		appQueue.mu.Lock()
+		appQueue.persist = false
+		appQueue.entries = nil
+		appQueue.paused = false
+		appQueue.mu.Unlock()
+	})
+
+	var t1, t2 Task
+	_ = json.Unmarshal([]byte(app.CreateTask(`{"title":"基础任务","description":"先做这个","mode":"parallel"}`)), &t1)
+	_ = json.Unmarshal([]byte(app.CreateTask(`{"title":"依赖任务","description":"后做这个","dependencies":["`+t1.ID+`"]}`)), &t2)
+
+	// 先把 t2 入队，再把 t1 高优先级入队；worker 应先执行 t1 再执行 t2
+	app.QueueEnqueue(t2.ID, 1)
+	app.QueueEnqueue(t1.ID, 10)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var g1, g2 Task
+		_ = json.Unmarshal([]byte(app.GetTask(t1.ID)), &g1)
+		_ = json.Unmarshal([]byte(app.GetTask(t2.ID)), &g2)
+		if g1.Status == "completed" && g2.Status == "completed" {
+			if len(g1.SubTasks) != 2 || len(g2.SubTasks) != 2 {
+				t.Fatalf("expected decomposed subtasks: g1=%+v g2=%+v", g1.SubTasks, g2.SubTasks)
+			}
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("tasks did not finish in time: t1=%s t2=%s", app.GetTask(t1.ID), app.GetTask(t2.ID))
 }

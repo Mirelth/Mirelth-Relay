@@ -23,6 +23,7 @@ import {
 import type { UpdateInfo } from '@shared/types'
 import { relativeTime } from '@app/lib/format'
 import { ThemeProvider, useTheme } from './Theme'
+import { call } from '../relay'
 
 /** 全局刷新上下文：refreshTick 变化时各页面重新拉数据 */
 interface RefreshContextValue {
@@ -73,9 +74,24 @@ export default function Layout() {
   const [update, setUpdate] = useState<UpdateInfo | null>(null)
   const [updateOpen, setUpdateOpen] = useState(false)
   const [checking, setChecking] = useState(false)
+  const [gwPill, setGwPill] = useState<{ running: boolean; port: number; privacy: boolean } | null>(null)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const navigate = useNavigate()
   const location = useLocation()
+
+  useEffect(() => {
+    void Promise.all([
+      call<{ running: boolean; addr?: string }>('GetGatewayStatus').catch(() => null),
+      call<{ port?: number; privacy?: { enabled?: boolean } }>('GetConfig').catch(() => null)
+    ]).then(([st, cfg]) => {
+      if (!st && !cfg) return
+      setGwPill({
+        running: Boolean(st?.running),
+        port: Number(cfg?.port) || 8790,
+        privacy: Boolean(cfg?.privacy?.enabled)
+      })
+    })
+  }, [refreshTick])
 
   const doRefresh = useCallback(async (): Promise<void> => {
     setRefreshing(true)
@@ -190,6 +206,30 @@ export default function Layout() {
             >
               <h1 className="text-base font-semibold">{current ? t(current.key) : t('nav.dashboard')}</h1>
               <div className="flex items-center gap-2">
+                {gwPill && (
+                  <button
+                    className="btn text-xs"
+                    onClick={() => navigate('/gateway')}
+                    title="查看与配置本地多协议网关"
+                  >
+                    <span
+                      className="inline-block h-2 w-2 rounded-full"
+                      style={{ background: gwPill.running ? 'var(--ok)' : 'var(--bad)' }}
+                    />
+                    <span>网关 :{gwPill.port}</span>
+                    {gwPill.privacy && (
+                      <span
+                        className="rounded px-1 text-[10px]"
+                        style={{
+                          background: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                          color: 'var(--accent)'
+                        }}
+                      >
+                        护盾
+                      </span>
+                    )}
+                  </button>
+                )}
                 <button
                   className="btn"
                   onClick={() => void runCheckUpdate(true)}

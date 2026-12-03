@@ -17,10 +17,11 @@ const (
 type qoderScanner struct{}
 
 func (qoderScanner) Meta() ScannerMeta {
+	installs := desktopAppPaths([]string{"Qoder.app"}, []string{"Qoder/Qoder.exe"})
 	return ScannerMeta{
 		ID: "qoder", Name: "Qoder", Vendor: "Alibaba", Kind: "ide", Color: "#f59e0b",
-		Probes:        []string{filepath.Join(homeDir(), ".qoder"), "/Applications/Qoder.app"},
-		InstallProbes: appPaths("Qoder.app"),
+		Probes:        append([]string{filepath.Join(homeDir(), ".qoder")}, installs...),
+		InstallProbes: installs,
 	}
 }
 
@@ -32,7 +33,7 @@ func (qoderScanner) Scan() AgentSnapshot {
 	if !detected {
 		return snap
 	}
-	snap.Info.Version = readAppBundleVersion("/Applications/Qoder.app")
+	snap.Info.Version = readAppVersion(meta.InstallProbes...)
 	snap.Configs = configFiles([]string{
 		filepath.Join(home, "settings.json"),
 		filepath.Join(home, ".qoder-app-status.json"),
@@ -97,16 +98,7 @@ func (qoderScanner) Scan() AgentSnapshot {
 // decodeQoderProjectDir 把 '-Users-new-x' 尽力还原成 '/Users/new/x'。
 // 目录名里的空格与短横线本身不可区分，所以这只是展示用路径，不保证等于真实路径。
 func decodeQoderProjectDir(name string) string {
-	if !strings.HasPrefix(name, "-") {
-		return ""
-	}
-	parts := []string{}
-	for _, p := range strings.Split(name, "-") {
-		if p != "" {
-			parts = append(parts, p)
-		}
-	}
-	return "/" + strings.Join(parts, "/")
+	return decodeEncodedProjectDir(name)
 }
 
 // parseQoderUsage 解析会话 JSONL 里的 usage 行（credits + 上下文占用比例）。

@@ -2,9 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -52,40 +56,82 @@ func ClassifyStatus(status int) Class {
 // AccountState 是一个账号的运行期状态，会被持久化到 state.json，
 // 让进程重启后不会立刻把已知的坏账号重新打一遍。
 type AccountState struct {
-	CooldownUntil    int64            `json:"cooldownUntil,omitempty"`
-	LastServedAt     int64            `json:"lastServedAt,omitempty"`
-	ConsecutiveFails int              `json:"consecutiveFails,omitempty"`
-	AuthFailAt       int64            `json:"authFailAt,omitempty"`
-	LastStatus       int              `json:"lastStatus,omitempty"`
-	LastError        string           `json:"lastError,omitempty"`
-	Unsupported      map[string]int64 `json:"unsupported,omitempty"`
+	CooldownUntil     int64            `json:"cooldownUntil,omitempty"`
+	LastServedAt      int64            `json:"lastServedAt,omitempty"`
+	ConsecutiveFails  int              `json:"consecutiveFails,omitempty"`
+	AuthFailAt        int64            `json:"authFailAt,omitempty"`
+	LastStatus        int              `json:"lastStatus,omitempty"`
+	LastError         string           `json:"lastError,omitempty"`
+	Unsupported       map[string]int64 `json:"unsupported,omitempty"`
+	RemainingRequests int64            `json:"remainingRequests,omitempty"`
+	LimitRequests     int64            `json:"limitRequests,omitempty"`
+	RemainingTokens   int64            `json:"remainingTokens,omitempty"`
+	LimitTokens       int64            `json:"limitTokens,omitempty"`
+	QuotaResetAt      int64            `json:"quotaResetAt,omitempty"`
+	BalanceUSD        float64          `json:"balanceUsd,omitempty"`
+	HasBalance        bool             `json:"hasBalance,omitempty"`
+	QuotaNote         string           `json:"quotaNote,omitempty"`
+	LastProbedAt      int64            `json:"lastProbedAt,omitempty"`
+	ProbeStatus       string           `json:"probeStatus,omitempty"`
+}
+
+// QuotaProbeResult 记录一次主动账号额度/连通性探测结果。
+type QuotaProbeResult struct {
+	AccountID         string  `json:"accountId"`
+	AccountName       string  `json:"accountName"`
+	OK                bool    `json:"ok"`
+	Status            int     `json:"status"`
+	LatencyMS         int64   `json:"latencyMs"`
+	BalanceUSD        float64 `json:"balanceUsd,omitempty"`
+	HasBalance        bool    `json:"hasBalance,omitempty"`
+	RemainingTokens   int64   `json:"remainingTokens,omitempty"`
+	LimitTokens       int64   `json:"limitTokens,omitempty"`
+	RemainingRequests int64   `json:"remainingRequests,omitempty"`
+	QuotaNote         string  `json:"quotaNote,omitempty"`
+	ProbedAt          int64   `json:"probedAt"`
+	Error             string  `json:"error,omitempty"`
 }
 
 // Candidate 是候选集里的一项，附带足够解释「为什么排在这里」的现场信息。
 type Candidate struct {
-	Account      *Upstream
-	Cooling      bool
-	CooldownMS   int64
-	Fails        int
-	LastServedAt int64
+	Account        *Upstream
+	TargetModel    string
+	Cooling        bool
+	CooldownMS     int64
+	Fails          int
+	LastServedAt   int64
+	QuotaLow       bool
+	QuotaExhausted bool
+	RemainingRatio float64
 }
 
-// Router 负责候选排序、冷却记账与单账号并发限流。所有方法可并发调用。
+type affinityEntry struct {
+	accountID string
+	expiresAt int64
+}
+
+// Router 负责候选排序、冷却记账、会话亲和、配额感知与单账号并发限流。所有方法可并发调用。
 type Router struct {
-	mu       sync.Mutex
-	states   map[string]*AccountState
-	inflight map[string]int
-	path     string
-	now      func() time.Time
+	mu        sync.Mutex
+	states    map[string]*AccountState
+	inflight  map[string]int
+	affinity  map[string]affinityEntry
+	path      string
+	now       func() time.Time
+	dirty     bool
+	saveTimer *time.Timer
+	saveDelay time.Duration
 }
 
 // NewRouter 从磁盘恢复状态；文件缺失或损坏都不影响启动（坏文件按空状态处理）。
 func NewRouter(path string) *Router {
 	r := &Router{
-		states:   map[string]*AccountState{},
-		inflight: map[string]int{},
-		path:     path,
-		now:      time.Now,
+		states:    map[string]*AccountState{},
+		inflight:  map[string]int{},
+		affinity:  map[string]affinityEntry{},
+		path:      path,
+		now:       time.Now,
+		saveDelay: 500 * time.Millisecond,
 	}
 	if b, err := os.ReadFile(path); err == nil {
 		var saved map[string]*AccountState
@@ -140,30 +186,312 @@ func (r *Router) Candidates(cfg *Config, model string) []Candidate {
 		}
 		out = append(out, c)
 	}
+	sortCandidates(out, "weighted")
+	return out
+}
+
+func sortCandidates(out []Candidate, strategy string) {
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.Cooling != b.Cooling {
 			return !a.Cooling
 		}
 		if a.Cooling && a.CooldownMS != b.CooldownMS {
-			// 全都在冷却时，先试最早解冻的。
 			return a.CooldownMS < b.CooldownMS
 		}
-		if a.Account.weight() != b.Account.weight() {
-			return a.Account.weight() > b.Account.weight()
+		if a.QuotaExhausted != b.QuotaExhausted {
+			return !a.QuotaExhausted
 		}
-		if a.LastServedAt != b.LastServedAt {
-			return a.LastServedAt < b.LastServedAt
+		if strategy == "quota-aware" {
+			if a.QuotaLow != b.QuotaLow {
+				return !a.QuotaLow
+			}
+			if a.RemainingRatio != b.RemainingRatio {
+				return a.RemainingRatio > b.RemainingRatio
+			}
+		}
+		if strategy != "priority" && strategy != "round-robin" {
+			if a.Account.weight() != b.Account.weight() {
+				return a.Account.weight() > b.Account.weight()
+			}
+		}
+		if strategy != "priority" {
+			if a.LastServedAt != b.LastServedAt {
+				return a.LastServedAt < b.LastServedAt
+			}
 		}
 		if a.Fails != b.Fails {
 			return a.Fails < b.Fails
 		}
+		if strategy == "priority" {
+			return false
+		}
 		return a.Account.ID < b.Account.ID
 	})
-	return out
+}
+
+func matchGroupPattern(pattern, model string) bool {
+	p := strings.TrimSpace(pattern)
+	if p == "" || model == "" {
+		return false
+	}
+	if strings.EqualFold(p, model) {
+		return true
+	}
+	if strings.HasSuffix(p, "*") {
+		prefix := strings.TrimSuffix(p, "*")
+		return strings.HasPrefix(strings.ToLower(model), strings.ToLower(prefix))
+	}
+	ok, err := filepath.Match(strings.ToLower(p), strings.ToLower(model))
+	return err == nil && ok
+}
+
+func findMatchingGroup(cfg *Config, requestedModel string) *RoutingGroup {
+	if cfg == nil || requestedModel == "" {
+		return nil
+	}
+	for i := range cfg.Groups {
+		g := &cfg.Groups[i]
+		if !g.Enabled {
+			continue
+		}
+		if strings.EqualFold(g.Pattern, requestedModel) || strings.EqualFold("group/"+g.Name, requestedModel) {
+			return g
+		}
+	}
+	for i := range cfg.Groups {
+		g := &cfg.Groups[i]
+		if g.Enabled && matchGroupPattern(g.Pattern, requestedModel) {
+			return g
+		}
+	}
+	return nil
+}
+
+// ResolveCandidates 结合路由组、模型别名映射、配额感知与会话亲和返回排序后的候选账号。
+func (r *Router) ResolveCandidates(cfg *Config, requestedModel, sessionKey string, todayByAccount map[string]AccountDailyUsage) ([]Candidate, string, bool) {
+	if cfg == nil {
+		return nil, "", false
+	}
+	now := r.now().UnixMilli()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	grp := findMatchingGroup(cfg, requestedModel)
+	groupName := ""
+	strategy := "weighted"
+	out := []Candidate{}
+	seenID := map[string]bool{}
+
+	buildCand := func(u *Upstream, explicitTarget string) (Candidate, bool) {
+		if !u.Enabled {
+			return Candidate{}, false
+		}
+		targetModel := explicitTarget
+		if targetModel == "" {
+			targetModel = u.resolveModel(requestedModel)
+		}
+		st := r.states[u.ID]
+		if st == nil {
+			st = &AccountState{}
+		}
+		if until, bad := st.Unsupported[targetModel]; bad && until > now {
+			return Candidate{}, false
+		}
+		c := Candidate{
+			Account:        u,
+			TargetModel:    targetModel,
+			Fails:          st.ConsecutiveFails,
+			LastServedAt:   st.LastServedAt,
+			RemainingRatio: 1.0,
+		}
+		if st.CooldownUntil > now {
+			c.Cooling = true
+			c.CooldownMS = st.CooldownUntil - now
+		}
+		daily := todayByAccount[u.ID]
+		if u.QuotaLimitTokens > 0 {
+			rem := float64(u.QuotaLimitTokens-daily.Tokens) / float64(u.QuotaLimitTokens)
+			if rem < 0 {
+				rem = 0
+			}
+			c.RemainingRatio = minFloat(c.RemainingRatio, rem)
+			if daily.Tokens >= u.QuotaLimitTokens {
+				c.QuotaExhausted = true
+			} else if rem < 0.15 {
+				c.QuotaLow = true
+			}
+		}
+		if u.QuotaLimitUSD > 0 {
+			rem := (u.QuotaLimitUSD - daily.CostUSD) / u.QuotaLimitUSD
+			if rem < 0 {
+				rem = 0
+			}
+			c.RemainingRatio = minFloat(c.RemainingRatio, rem)
+			if daily.CostUSD >= u.QuotaLimitUSD {
+				c.QuotaExhausted = true
+			} else if rem < 0.15 {
+				c.QuotaLow = true
+			}
+		}
+		if st.LimitTokens > 0 && (st.QuotaResetAt == 0 || st.QuotaResetAt > now) {
+			rem := float64(st.RemainingTokens) / float64(st.LimitTokens)
+			c.RemainingRatio = minFloat(c.RemainingRatio, rem)
+			if st.RemainingTokens <= 0 {
+				c.QuotaExhausted = true
+			} else if rem < 0.15 {
+				c.QuotaLow = true
+			}
+		}
+		if st.LimitRequests > 0 && (st.QuotaResetAt == 0 || st.QuotaResetAt > now) {
+			rem := float64(st.RemainingRequests) / float64(st.LimitRequests)
+			c.RemainingRatio = minFloat(c.RemainingRatio, rem)
+			if st.RemainingRequests <= 0 {
+				c.QuotaExhausted = true
+			}
+		}
+		return c, true
+	}
+
+	if grp != nil {
+		groupName = grp.Name
+		if grp.Strategy != "" {
+			strategy = grp.Strategy
+		}
+		byID := map[string]*Upstream{}
+		for i := range cfg.Upstreams {
+			byID[cfg.Upstreams[i].ID] = &cfg.Upstreams[i]
+		}
+		for _, tgt := range grp.Targets {
+			if tgt.AccountID != "" {
+				if u := byID[tgt.AccountID]; u != nil && !seenID[u.ID] {
+					if c, ok := buildCand(u, tgt.TargetModel); ok {
+						seenID[u.ID] = true
+						out = append(out, c)
+					}
+				}
+			} else if tgt.Group != "" {
+				for i := range cfg.Upstreams {
+					u := &cfg.Upstreams[i]
+					if strings.EqualFold(u.Group, tgt.Group) && !seenID[u.ID] {
+						if c, ok := buildCand(u, tgt.TargetModel); ok {
+							seenID[u.ID] = true
+							out = append(out, c)
+						}
+					}
+				}
+			}
+		}
+	} else {
+		for i := range cfg.Upstreams {
+			u := &cfg.Upstreams[i]
+			if !u.serves(requestedModel) {
+				continue
+			}
+			if c, ok := buildCand(u, ""); ok {
+				out = append(out, c)
+			}
+		}
+	}
+
+	sortCandidates(out, strategy)
+
+	affinityHit := false
+	if cfg.SessionAffinity && sessionKey != "" && len(out) > 1 {
+		key := sessionKey + "|" + requestedModel
+		if entry, ok := r.affinity[key]; ok {
+			if entry.expiresAt > now {
+				for idx, c := range out {
+					if c.Account.ID == entry.accountID && !c.Cooling && !c.QuotaExhausted {
+						if idx > 0 {
+							out = append([]Candidate{c}, append(out[:idx], out[idx+1:]...)...)
+						}
+						affinityHit = true
+						break
+					}
+				}
+			} else {
+				delete(r.affinity, key)
+			}
+		}
+	}
+	return out, groupName, affinityHit
+}
+
+func minFloat(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// SetAffinity 记录会话亲和，在 TTL 内优先复用同一健康账号。
+func (r *Router) SetAffinity(sessionKey, model, accountID string, ttl time.Duration) {
+	if sessionKey == "" || accountID == "" || ttl <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.affinity == nil {
+		r.affinity = map[string]affinityEntry{}
+	}
+	now := r.now()
+	r.affinity[sessionKey+"|"+model] = affinityEntry{
+		accountID: accountID,
+		expiresAt: now.Add(ttl).UnixMilli(),
+	}
+	if len(r.affinity) > 512 {
+		nowMS := now.UnixMilli()
+		for k, v := range r.affinity {
+			if v.expiresAt <= nowMS {
+				delete(r.affinity, k)
+			}
+		}
+	}
+	r.mu.Unlock()
+}
+
+// RecordRateLimitHeaders 提取上游响应头中的剩余额度信息，驱动额度感知路由。
+func (r *Router) RecordRateLimitHeaders(id string, h http.Header) {
+	if h == nil {
+		return
+	}
+	parseInt64Header := func(names ...string) (int64, bool) {
+		for _, n := range names {
+			if v := strings.TrimSpace(h.Get(n)); v != "" {
+				if parsed, err := strconv.ParseInt(v, 10, 64); err == nil {
+					return parsed, true
+				}
+			}
+		}
+		return 0, false
+	}
+	remReq, okRemReq := parseInt64Header("x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining")
+	limReq, okLimReq := parseInt64Header("x-ratelimit-limit-requests", "anthropic-ratelimit-requests-limit")
+	remTok, okRemTok := parseInt64Header("x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining")
+	limTok, okLimTok := parseInt64Header("x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit")
+	if !okRemReq && !okLimReq && !okRemTok && !okLimTok {
+		return
+	}
+	r.mu.Lock()
+	st := r.stateLocked(id)
+	if okRemReq {
+		st.RemainingRequests = remReq
+	}
+	if okLimReq {
+		st.LimitRequests = limReq
+	}
+	if okRemTok {
+		st.RemainingTokens = remTok
+	}
+	if okLimTok {
+		st.LimitTokens = limTok
+	}
+	st.QuotaResetAt = r.now().Add(time.Minute).UnixMilli()
+	r.mu.Unlock()
 }
 
 // Served 记录一次成功：清冷却、清连续失败、更新最近服务时间。
+// 使用防抖落盘，避免每次成功请求都在持锁状态下同步写磁盘。
 func (r *Router) Served(id string, status int) {
 	r.mu.Lock()
 	st := r.stateLocked(id)
@@ -173,7 +501,7 @@ func (r *Router) Served(id string, status int) {
 	st.LastServedAt = r.now().UnixMilli()
 	st.LastStatus = status
 	st.LastError = ""
-	r.saveLocked()
+	r.scheduleSaveLocked()
 	r.mu.Unlock()
 }
 
@@ -265,27 +593,80 @@ func (r *Router) Inflight(id string) int {
 
 // AccountSnapshot 是账号面板的一行。
 type AccountSnapshot struct {
-	ID               string   `json:"id"`
-	Name             string   `json:"name"`
-	Group            string   `json:"group"`
-	Models           []string `json:"models"`
-	Enabled          bool     `json:"enabled"`
-	Weight           int      `json:"weight"`
-	MaxConcurrent    int      `json:"maxConcurrent"`
-	Inflight         int      `json:"inflight"`
-	CoolingForMS     int64    `json:"coolingForMs"`
-	AuthFailed       bool     `json:"authFailed"`
-	ConsecutiveFails int      `json:"consecutiveFails"`
-	LastServedAt     int64    `json:"lastServedAt"`
-	LastStatus       int      `json:"lastStatus"`
-	LastError        string   `json:"lastError"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Kind              string   `json:"kind"`
+	Group             string   `json:"group"`
+	Models            []string `json:"models"`
+	Enabled           bool     `json:"enabled"`
+	Weight            int      `json:"weight"`
+	MaxConcurrent     int      `json:"maxConcurrent"`
+	Inflight          int      `json:"inflight"`
+	CoolingForMS      int64    `json:"coolingForMs"`
+	AuthFailed        bool     `json:"authFailed"`
+	AuthSource        string   `json:"authSource,omitempty"`
+	AuthExpiresAt     int64    `json:"authExpiresAt,omitempty"`
+	ConsecutiveFails  int      `json:"consecutiveFails"`
+	LastServedAt      int64    `json:"lastServedAt"`
+	LastStatus        int      `json:"lastStatus"`
+	LastError         string   `json:"lastError"`
+	RemainingTokens   int64    `json:"remainingTokens,omitempty"`
+	LimitTokens       int64    `json:"limitTokens,omitempty"`
+	RemainingRequests int64    `json:"remainingRequests,omitempty"`
+	QuotaLimitTokens  int64    `json:"quotaLimitTokens,omitempty"`
+	QuotaLimitUSD     float64  `json:"quotaLimitUsd,omitempty"`
+	TodayTokens       int64    `json:"todayTokens,omitempty"`
+	TodayCostUSD      float64  `json:"todayCostUsd,omitempty"`
+	BalanceUSD        float64  `json:"balanceUsd,omitempty"`
+	HasBalance        bool     `json:"hasBalance,omitempty"`
+	QuotaNote         string   `json:"quotaNote,omitempty"`
+	LastProbedAt      int64    `json:"lastProbedAt,omitempty"`
+	ProbeStatus       string   `json:"probeStatus,omitempty"`
 	// 近一小时的尝试成败数（来自 gw_attempt）。
 	OKCount   int64 `json:"okCount"`
 	FailCount int64 `json:"failCount"`
 }
 
+// RecordProbe 保存主动探测到的余额与状态摘要。
+func (r *Router) RecordProbe(id string, res QuotaProbeResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.stateLocked(id)
+	st.LastProbedAt = res.ProbedAt
+	if res.OK {
+		st.ProbeStatus = "ok"
+	} else if res.Status > 0 {
+		st.ProbeStatus = fmt.Sprintf("HTTP %d", res.Status)
+	} else {
+		st.ProbeStatus = "error"
+	}
+	if res.HasBalance {
+		st.HasBalance = true
+		st.BalanceUSD = res.BalanceUSD
+	}
+	if res.QuotaNote != "" {
+		st.QuotaNote = res.QuotaNote
+	} else if res.Error != "" {
+		st.QuotaNote = res.Error
+	}
+	if res.RemainingTokens > 0 {
+		st.RemainingTokens = res.RemainingTokens
+	}
+	if res.LimitTokens > 0 {
+		st.LimitTokens = res.LimitTokens
+	}
+	if res.RemainingRequests > 0 {
+		st.RemainingRequests = res.RemainingRequests
+	}
+	r.saveLocked()
+}
+
 // Snapshot 输出账号面板需要的全部状态，同时按配置顺序保留已下线账号的现场。
 func (r *Router) Snapshot(cfg *Config) []AccountSnapshot {
+	return r.SnapshotWithUsage(cfg, nil)
+}
+
+func (r *Router) SnapshotWithUsage(cfg *Config, todayByAccount map[string]AccountDailyUsage) []AccountSnapshot {
 	now := r.now().UnixMilli()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -299,12 +680,18 @@ func (r *Router) Snapshot(cfg *Config) []AccountSnapshot {
 		if st == nil {
 			st = &AccountState{}
 		}
+		daily := todayByAccount[u.ID]
 		row := AccountSnapshot{
-			ID: u.ID, Name: u.Name, Group: u.Group, Models: u.servedModels(),
+			ID: u.ID, Name: u.Name, Kind: string(normalizeProtocol(u.Kind)), Group: u.Group, Models: u.servedModels(),
 			Enabled: u.Enabled, Weight: u.weight(), MaxConcurrent: u.MaxConcurrent,
 			Inflight: r.inflight[u.ID], ConsecutiveFails: st.ConsecutiveFails,
 			LastServedAt: st.LastServedAt, LastStatus: st.LastStatus, LastError: st.LastError,
-			AuthFailed: st.AuthFailAt > 0,
+			AuthFailed: st.AuthFailAt > 0, AuthSource: u.AuthSource, AuthExpiresAt: u.AuthExpiresAt,
+			RemainingTokens: st.RemainingTokens, LimitTokens: st.LimitTokens, RemainingRequests: st.RemainingRequests,
+			QuotaLimitTokens: u.QuotaLimitTokens, QuotaLimitUSD: u.QuotaLimitUSD,
+			TodayTokens: daily.Tokens, TodayCostUSD: daily.CostUSD,
+			BalanceUSD: st.BalanceUSD, HasBalance: st.HasBalance, QuotaNote: st.QuotaNote,
+			LastProbedAt: st.LastProbedAt, ProbeStatus: st.ProbeStatus,
 		}
 		if st.CooldownUntil > now {
 			row.CoolingForMS = st.CooldownUntil - now
@@ -338,8 +725,49 @@ func (r *Router) Save(cfg *Config) {
 	r.saveLocked()
 }
 
+// Flush 立即将防抖队列中未落盘的状态写入磁盘（进程优雅退出时调用）。
+func (r *Router) Flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.saveTimer != nil {
+		r.saveTimer.Stop()
+		r.saveTimer = nil
+	}
+	if r.dirty {
+		r.saveLocked()
+	}
+}
+
+func (r *Router) scheduleSaveLocked() {
+	if r.path == "" {
+		return
+	}
+	r.dirty = true
+	if r.saveDelay <= 0 {
+		r.saveLocked()
+		return
+	}
+	if r.saveTimer != nil {
+		return
+	}
+	delay := r.saveDelay
+	r.saveTimer = time.AfterFunc(delay, func() {
+		r.mu.Lock()
+		r.saveTimer = nil
+		if r.dirty {
+			r.saveLocked()
+		}
+		r.mu.Unlock()
+	})
+}
+
 // saveLocked 先写临时文件再改名，避免半截 JSON 让下次启动丢掉全部冷却状态。
 func (r *Router) saveLocked() {
+	if r.saveTimer != nil {
+		r.saveTimer.Stop()
+		r.saveTimer = nil
+	}
+	r.dirty = false
 	if r.path == "" {
 		return
 	}

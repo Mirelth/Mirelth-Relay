@@ -21,14 +21,17 @@ import (
 const maxBody = 32 << 20
 
 type Gateway struct {
-	cfg    func() *Config
-	store  *Store
-	router *Router
-	client *http.Client
-	mu     sync.Mutex
-	srv    *http.Server
-	ln     net.Listener
-	port   int
+	cfg     func() *Config
+	store   *Store
+	router  *Router
+	client  *http.Client
+	mu      sync.Mutex
+	srv     *http.Server
+	ln      net.Listener
+	port    int
+	webApp  *App
+	webUI   bool
+	uiToken string
 }
 
 func newGateway(cfg func() *Config, store *Store, router *Router) *Gateway {
@@ -87,33 +90,99 @@ func (g *Gateway) Addr() string {
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	cfg := g.cfg()
+	path := strings.TrimSuffix(r.URL.Path, "/")
+	if g.webUI && g.webApp != nil {
+		if r.Method == http.MethodGet && path == "/_relay/health" {
+			if !isLoopbackHost(r.Host) {
+				writeJSON(w, http.StatusForbidden, openAIError("forbidden non-loopback host", "forbidden"))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": appVersion, "port": g.port, "headless": true})
+			return
+		}
+		if strings.HasPrefix(path, "/_relay/") {
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if r.Method == http.MethodPost && path == "/_relay/invoke" {
+				g.handleWebInvoke(w, r, cfg)
+				return
+			}
+			if r.Method == http.MethodPost && strings.HasPrefix(path, "/_relay/call/") {
+				g.handleWebCall(w, r, cfg, strings.TrimPrefix(path, "/_relay/call/"))
+				return
+			}
+		}
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isGatewayAPIRoute(path) {
+			g.serveWebAsset(w, r)
+			return
+		}
+	}
+	// 仅对受 API Key 保护的 LLM / MCP API 路径放行跨域，不对 /_relay/* 与控制台页面暴露通配 CORS。
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "authorization, x-api-key, content-type")
+	w.Header().Set("Access-Control-Allow-Headers", "authorization, x-api-key, x-goog-api-key, content-type, anthropic-version, anthropic-beta, x-relay-agent, x-relay-source, x-relay-session")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	cfg := g.cfg()
+	ingressProto, pathModel, isLLM := matchLLMRoute(r.Method, path)
 	if !authorized(r, cfg.APIKey) {
-		writeJSON(w, http.StatusUnauthorized, openAIError("invalid api key", "authentication_error"))
+		writeProtocolError(w, ingressProto, http.StatusUnauthorized, "invalid api key", "authentication_error")
 		return
 	}
-	path := strings.TrimSuffix(r.URL.Path, "/")
 	switch {
 	case r.Method == http.MethodGet && (path == "/v1/models" || path == "/models"):
 		g.listModels(w, cfg)
-	case r.Method == http.MethodPost && (path == "/v1/chat/completions" || path == "/chat/completions"):
-		g.chat(w, r, cfg)
+	case r.Method == http.MethodPost && path == "/mcp":
+		g.handleMCP(w, r, cfg)
+	case isLLM:
+		g.chatWithProto(w, r, cfg, ingressProto, pathModel)
 	default:
 		writeJSON(w, http.StatusNotFound, openAIError("unknown route", "invalid_request_error"))
 	}
+}
+
+func matchLLMRoute(method, path string) (Protocol, string, bool) {
+	if method != http.MethodPost {
+		return ProtoOpenAIChat, "", false
+	}
+	switch path {
+	case "/v1/chat/completions", "/chat/completions":
+		return ProtoOpenAIChat, "", true
+	case "/v1/messages", "/messages":
+		return ProtoAnthropic, "", true
+	case "/v1/responses", "/responses":
+		return ProtoOpenAIResponses, "", true
+	}
+	// Gemini: /v1beta/models/{model}:generateContent 或 :streamGenerateContent
+	for _, prefix := range []string{"/v1beta/models/", "/v1/models/", "/models/"} {
+		if strings.HasPrefix(path, prefix) {
+			rest := strings.TrimPrefix(path, prefix)
+			if idx := strings.Index(rest, ":"); idx > 0 {
+				model := rest[:idx]
+				action := rest[idx+1:]
+				if action == "generateContent" || action == "streamGenerateContent" {
+					return ProtoGemini, model, true
+				}
+			}
+		}
+	}
+	return ProtoOpenAIChat, "", false
 }
 
 func authorized(r *http.Request, key string) bool {
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if got == "" {
 		got = r.Header.Get("x-api-key")
+	}
+	if got == "" {
+		got = r.Header.Get("x-goog-api-key")
+	}
+	if got == "" {
+		got = r.URL.Query().Get("key")
 	}
 	if got == "" || key == "" {
 		return false
@@ -141,12 +210,30 @@ func (g *Gateway) listModels(w http.ResponseWriter, cfg *Config) {
 			data = append(data, item{ID: model, Object: "model", OwnedBy: u.Name})
 		}
 	}
+	for _, grp := range cfg.Groups {
+		if !grp.Enabled || grp.Pattern == "" || strings.Contains(grp.Pattern, "*") {
+			continue
+		}
+		if !seen[grp.Pattern] {
+			seen[grp.Pattern] = true
+			data = append(data, item{ID: grp.Pattern, Object: "model", OwnedBy: "relay-group:" + grp.Name})
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+func sessionKeyOf(r *http.Request) string {
+	for _, h := range []string{"X-Relay-Session", "X-Session-Id", "X-Opencode-Session"} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			return clip(v, 64)
+		}
+	}
+	return agentOf(r)
 }
 
 // ---------- 请求入口 ----------
 
-func (g *Gateway) chat(w http.ResponseWriter, r *http.Request, cfg *Config) {
+func (g *Gateway) chatWithProto(w http.ResponseWriter, r *http.Request, cfg *Config, ingressProto Protocol, pathModel string) {
 	start := time.Now()
 	reqID := newRequestID()
 	source := r.Header.Get("X-Relay-Source")
@@ -155,19 +242,91 @@ func (g *Gateway) chat(w http.ResponseWriter, r *http.Request, cfg *Config) {
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, openAIError("cannot read request body", "invalid_request_error"))
+		writeProtocolError(w, ingressProto, http.StatusBadRequest, "cannot read request body", "invalid_request_error")
 		return
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(body, &payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, openAIError("invalid json body", "invalid_request_error"))
+		writeProtocolError(w, ingressProto, http.StatusBadRequest, "invalid json body", "invalid_request_error")
 		return
 	}
-	model, _ := payload["model"].(string)
-	stream, _ := payload["stream"].(bool)
+	canonReq := decodeRequest(ingressProto, payload, pathModel)
+	if ingressProto == ProtoGemini && strings.Contains(r.URL.Path, ":streamGenerateContent") {
+		canonReq.Stream = true
+	}
+	model := canonReq.Model
+	stream := canonReq.Stream
+	agent := agentOf(r)
+
+	// 1) 实时约束检查（Token 日限 / 成本上限 / 模型白名单 / 允许时段）
+	var cTokens int64
+	var cCost float64
+	if g.store != nil {
+		cTokens, cCost = g.store.TodayUsageSummary(model)
+		if cTokens == 0 && agent != "" {
+			cTokens, cCost = g.store.TodayUsageSummary(agent)
+		}
+	}
+	cctx := ConstraintContext{
+		Model: model, TokensToday: cTokens, CostToday: cCost,
+		CurrentHour: time.Now().Hour(), hasHour: true,
+	}
+	violations := validateConstraints(agent, cctx)
+	var warnMsgs []string
+	for _, v := range violations {
+		if g.store != nil {
+			_ = g.store.InsertViolation(ViolationRecord{
+				TS: time.Now().UnixMilli(), Agent: agent, Model: model,
+				RuleID: v.ConstraintID, Type: v.Type, Action: v.Action, Message: v.Message,
+			})
+		}
+		allowed, msg := handleViolation(v)
+		if !allowed {
+			code := http.StatusTooManyRequests
+			if v.Type == "model-whitelist" || v.Type == "time-window" {
+				code = http.StatusForbidden
+			}
+			elapsed := time.Since(start).Milliseconds()
+			g.saveTrace(TraceRequest{
+				ID: reqID, TS: start.UnixMilli(), Endpoint: r.URL.Path, Agent: agent,
+				Model: model, Protocol: string(ingressProto), ConstraintNote: msg,
+				Status: code, MS: elapsed, Error: msg, Attempts: []Attempt{},
+			})
+			writeProtocolError(w, ingressProto, code, msg, "policy_violation")
+			return
+		}
+		if msg != "" {
+			warnMsgs = append(warnMsgs, msg)
+		}
+	}
+	constraintNote := strings.Join(warnMsgs, "；")
+	if constraintNote != "" {
+		w.Header().Set("X-Relay-Warning", constraintNote)
+	}
+
+	// 2) 隐私护盾：脱敏出站文本
+	var priv *PrivacySession
+	if cfg.Privacy.Enabled {
+		priv = newPrivacySession(cfg.Privacy)
+		priv.MaskCanonicalRequest(&canonReq)
+	}
+	maskCount := priv.Count()
+	needRestore := maskCount > 0 && cfg.Privacy.RestoreInResponse
+
+	sessionKey := sessionKeyOf(r)
+	var todayByAccount map[string]AccountDailyUsage
+	if g.store != nil {
+		todayByAccount = g.store.TodayUsageByAccount()
+	}
 
 	// dispatch 只在拿到可用响应头时才返回，所以以下换账号过程对客户端完全透明。
-	hit, attempts, err := g.dispatch(r, cfg, model, payload, stream)
+	hit, attempts, err := g.dispatchProto(r, cfg, model, canonReq, payload, dispatchOpts{
+		IngressProto:   ingressProto,
+		SessionKey:     sessionKey,
+		TodayByAccount: todayByAccount,
+		ForceReencode:  maskCount > 0,
+		ExtraHeaders:   r.Header,
+	})
 	if err != nil {
 		status := http.StatusServiceUnavailable
 		var giveUp *giveUpError
@@ -182,14 +341,15 @@ func (g *Gateway) chat(w http.ResponseWriter, r *http.Request, cfg *Config) {
 			if errors.Is(err, errNoUpstream) {
 				msg = "no enabled upstream for model " + model
 			}
-			writeJSON(w, status, openAIError(msg, "server_error"))
+			writeProtocolError(w, ingressProto, status, msg, "server_error")
 		}
 		elapsed := time.Since(start).Milliseconds()
 		g.record(UsageRow{RequestID: reqID, TS: start.UnixMilli(), Model: model, Source: source,
 			Status: failureStatus(err), Requests: 1, LatencyMS: elapsed})
 		g.saveTrace(TraceRequest{ID: reqID, TS: start.UnixMilli(), Endpoint: r.URL.Path,
-			Agent: agentOf(r), Model: model, Status: status, MS: elapsed, Tries: countTries(attempts),
-			Error: err.Error(), Attempts: attempts})
+			Agent: agent, Model: model, Protocol: string(ingressProto),
+			PrivacyMasks: maskCount, ConstraintNote: constraintNote,
+			Status: status, MS: elapsed, Tries: countTries(attempts), Error: err.Error(), Attempts: attempts})
 		return
 	}
 	defer func() {
@@ -199,23 +359,39 @@ func (g *Gateway) chat(w http.ResponseWriter, r *http.Request, cfg *Config) {
 	}()
 
 	g.router.Served(hit.up.ID, hit.resp.StatusCode)
-	// 把「换了几次账号」直接告诉调用方，排查时不必先看页面。
 	w.Header().Set("X-Relay-Request-Id", reqID)
 	w.Header().Set("X-Relay-Account", hit.up.Name)
 	w.Header().Set("X-Relay-Attempts", itoa(int64(hit.trace.Index)))
+	w.Header().Set("X-Relay-Protocol", string(ingressProto))
+	if hit.group != "" {
+		w.Header().Set("X-Relay-Group", hit.group)
+	}
+	if hit.targetModel != "" && hit.targetModel != model {
+		w.Header().Set("X-Relay-Upstream-Model", hit.targetModel)
+	}
+	if hit.affinityHit {
+		w.Header().Set("X-Relay-Affinity", "hit")
+	}
+	if maskCount > 0 {
+		w.Header().Set("X-Relay-Privacy-Masks", itoa(int64(maskCount)))
+	}
 
 	upBody := &countingReader{r: hit.resp.Body}
 	var row UsageRow
 	if stream {
-		row = g.chatStream(w, upBody, hit.up, cfg, reqID, start, model, source, &hit.trace)
+		row = g.chatStreamProto(w, upBody, hit.up, cfg, reqID, start, model, source, ingressProto, &hit.trace, priv, needRestore)
 	} else {
-		row = g.chatOnce(w, upBody, hit.up, cfg, reqID, start, model, source, payload)
+		row = g.chatOnceProto(w, upBody, hit.up, cfg, reqID, start, model, source, ingressProto, payload, priv, needRestore)
 	}
+	row.AccountID = hit.up.ID
 	g.record(row)
 
-	trace := TraceRequest{ID: reqID, TS: start.UnixMilli(), Endpoint: r.URL.Path, Agent: agentOf(r),
-		Model: row.Model, Status: hit.resp.StatusCode, MS: row.LatencyMS, Tries: hit.trace.Index,
-		TTFTMS: hit.trace.TTFTMS, FirstByteMS: hit.trace.MS,
+	trace := TraceRequest{ID: reqID, TS: start.UnixMilli(), Endpoint: r.URL.Path, Agent: agent,
+		Model: row.Model, Protocol: string(ingressProto), Group: hit.group,
+		UpstreamModel: hit.targetModel, AffinityHit: hit.affinityHit,
+		PrivacyMasks: maskCount, ConstraintNote: constraintNote,
+		Status: hit.resp.StatusCode, MS: row.LatencyMS,
+		Tries: hit.trace.Index, TTFTMS: hit.trace.TTFTMS, FirstByteMS: hit.trace.MS,
 		InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CacheRead: row.CacheRead,
 		CacheWrite: row.CacheWrite, Reasoning: row.Reasoning, UpBytes: upBody.n,
 		Attempts: append(append([]Attempt{}, attempts...), hit.trace)}
@@ -254,28 +430,140 @@ func failureStatus(err error) string {
 // ---------- 上游请求构造 ----------
 
 func buildUpstreamRequest(ctx context.Context, up *Upstream, payload map[string]any, stream bool) (*http.Request, error) {
+	canon := decodeOpenAIChatRequest(payload)
+	canon.Stream = stream
+	return buildUpstreamRequestForProto(ctx, up, ProtoOpenAIChat, canon, payload, canon.Model)
+}
+
+func buildUpstreamRequestForProto(ctx context.Context, up *Upstream, ingressProto Protocol, canon CanonicalRequest, rawPayload map[string]any, targetModel string) (*http.Request, error) {
+	return buildUpstreamRequestWithHeaders(ctx, up, ingressProto, canon, rawPayload, targetModel, nil)
+}
+
+func mergeHeaderCSV(existing []string, required ...string) string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	for _, s := range existing {
+		add(s)
+	}
+	for _, s := range required {
+		add(s)
+	}
+	return strings.Join(out, ",")
+}
+
+func buildUpstreamRequestWithHeaders(ctx context.Context, up *Upstream, ingressProto Protocol, canon CanonicalRequest, rawPayload map[string]any, targetModel string, extraHeaders http.Header) (*http.Request, error) {
+	upProto := normalizeProtocol(up.Kind)
+	if targetModel == "" {
+		targetModel = canon.Model
+	}
+	reqModel := canon
+	reqModel.Model = targetModel
+
 	var url string
 	var body []byte
 	headers := map[string]string{"Content-Type": "application/json"}
+	base := strings.TrimRight(up.BaseURL, "/")
 
-	if up.Kind == "anthropic" {
-		url = strings.TrimRight(up.BaseURL, "/") + "/messages"
+	switch upProto {
+	case ProtoAnthropic:
+		url = base + "/messages"
+		isOAuthBearer := up.AuthSource == "claude-code" ||
+			strings.HasPrefix(up.AuthSource, "oauth:anthropic") ||
+			strings.HasPrefix(up.APIKey, "sk-ant-oat")
 		if up.APIKey != "" {
-			headers["x-api-key"] = up.APIKey
+			if isOAuthBearer {
+				headers["Authorization"] = "Bearer " + up.APIKey
+			} else {
+				headers["x-api-key"] = up.APIKey
+			}
 		}
-		headers["anthropic-version"] = "2023-06-01"
-		body = toAnthropicRequest(payload, stream)
-	} else {
-		url = strings.TrimRight(up.BaseURL, "/") + "/chat/completions"
+		ver := "2023-06-01"
+		if extraHeaders != nil {
+			if cv := strings.TrimSpace(extraHeaders.Get("anthropic-version")); cv != "" {
+				ver = cv
+			}
+		}
+		headers["anthropic-version"] = ver
+		var clientBetas []string
+		if extraHeaders != nil {
+			clientBetas = extraHeaders.Values("anthropic-beta")
+		}
+		var beta string
+		if isOAuthBearer {
+			beta = mergeHeaderCSV(clientBetas, "oauth-2025-04-20")
+		} else {
+			beta = mergeHeaderCSV(clientBetas)
+		}
+		if beta != "" {
+			headers["anthropic-beta"] = beta
+		}
+		if ingressProto == ProtoAnthropic && rawPayload != nil {
+			p := cloneMap(rawPayload)
+			p["model"] = targetModel
+			p["stream"] = canon.Stream
+			body, _ = json.Marshal(p)
+		} else {
+			body = encodeAnthropicRequest(reqModel)
+		}
+	case ProtoOpenAIResponses:
+		url = base + "/responses"
 		if up.APIKey != "" {
 			headers["Authorization"] = "Bearer " + up.APIKey
 		}
-		p := cloneMap(payload)
-		p["stream"] = stream
-		if stream {
-			p["stream_options"] = map[string]any{"include_usage": true}
+		if ingressProto == ProtoOpenAIResponses && rawPayload != nil {
+			p := cloneMap(rawPayload)
+			p["model"] = targetModel
+			p["stream"] = canon.Stream
+			body, _ = json.Marshal(p)
+		} else {
+			body = encodeResponsesRequest(reqModel)
 		}
-		body, _ = json.Marshal(p)
+	case ProtoGemini:
+		action := ":generateContent"
+		if canon.Stream {
+			action = ":streamGenerateContent?alt=sse"
+		}
+		url = base + "/models/" + targetModel + action
+		isOAuthBearer := up.AuthSource == "gemini-cli" ||
+			strings.HasPrefix(up.AuthSource, "oauth:gemini") ||
+			strings.HasPrefix(up.APIKey, "ya29.")
+		if up.APIKey != "" {
+			if isOAuthBearer {
+				headers["Authorization"] = "Bearer " + up.APIKey
+			} else {
+				headers["x-goog-api-key"] = up.APIKey
+			}
+		}
+		if ingressProto == ProtoGemini && rawPayload != nil {
+			body, _ = json.Marshal(rawPayload)
+		} else {
+			body = encodeGeminiRequest(reqModel)
+		}
+	default: // ProtoOpenAIChat
+		url = base + "/chat/completions"
+		if up.APIKey != "" {
+			headers["Authorization"] = "Bearer " + up.APIKey
+		}
+		if ingressProto == ProtoOpenAIChat && rawPayload != nil {
+			p := cloneMap(rawPayload)
+			p["model"] = targetModel
+			p["stream"] = canon.Stream
+			if canon.Stream {
+				p["stream_options"] = map[string]any{"include_usage": true}
+			}
+			body, _ = json.Marshal(p)
+		} else {
+			body = encodeOpenAIChatRequest(reqModel)
+		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -297,44 +585,9 @@ func cloneMap(in map[string]any) map[string]any {
 }
 
 func toAnthropicRequest(payload map[string]any, stream bool) []byte {
-	system := ""
-	messages := []any{}
-	if raw, ok := payload["messages"].([]any); ok {
-		for _, m := range raw {
-			msg, ok := m.(map[string]any)
-			if !ok {
-				continue
-			}
-			role, _ := msg["role"].(string)
-			content := contentToString(msg["content"])
-			if role == "system" {
-				system += content + "\n"
-				continue
-			}
-			if role != "user" && role != "assistant" {
-				continue
-			}
-			messages = append(messages, map[string]any{"role": role, "content": content})
-		}
-	}
-	maxTokens := 4096
-	if v, ok := payload["max_tokens"].(float64); ok && v > 0 {
-		maxTokens = int(v)
-	}
-	out := map[string]any{
-		"model":      payload["model"],
-		"messages":   messages,
-		"max_tokens": maxTokens,
-		"stream":     stream,
-	}
-	if system != "" {
-		out["system"] = strings.TrimSpace(system)
-	}
-	if v, ok := payload["temperature"]; ok {
-		out["temperature"] = v
-	}
-	b, _ := json.Marshal(out)
-	return b
+	req := decodeOpenAIChatRequest(payload)
+	req.Stream = stream
+	return encodeAnthropicRequest(req)
 }
 
 func contentToString(v any) string {
@@ -357,21 +610,32 @@ func contentToString(v any) string {
 
 // ---------- 非流式 ----------
 
-func (g *Gateway) chatOnce(w http.ResponseWriter, body *countingReader, up *Upstream, cfg *Config,
-	reqID string, start time.Time, model, source string, payload map[string]any) UsageRow {
+func (g *Gateway) chatOnceProto(w http.ResponseWriter, body *countingReader, up *Upstream, cfg *Config,
+	reqID string, start time.Time, model, source string, ingressProto Protocol, payload map[string]any,
+	priv *PrivacySession, needRestore bool) UsageRow {
 
 	respBytes, err := io.ReadAll(io.LimitReader(body, maxBody))
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, openAIError(err.Error(), "server_error"))
+		writeProtocolError(w, ingressProto, http.StatusBadGateway, err.Error(), "server_error")
 		return UsageRow{RequestID: reqID, TS: start.UnixMilli(), Model: model, Source: source,
 			Requests: 1, Status: "body-error", LatencyMS: time.Since(start).Milliseconds()}
 	}
+	upProto := normalizeProtocol(up.Kind)
 	var row UsageRow
-	if up.Kind == "anthropic" {
-		row = usageFromAnthropic(reqID, start, model, source, respBytes, cfg)
-		respBytes = fromAnthropic(respBytes, model)
-	} else {
+	if upProto == ProtoOpenAIChat {
 		row = usageFromResponse(reqID, start, model, source, payload, respBytes, cfg)
+	} else if upProto == ProtoAnthropic {
+		row = usageFromAnthropic(reqID, start, model, source, respBytes, cfg)
+	} else {
+		row = usageFromCanonical(reqID, start, model, source, upProto, respBytes, cfg)
+	}
+	if ingressProto != upProto || needRestore {
+		if canon, decErr := decodeResponse(upProto, respBytes, model); decErr == nil {
+			if needRestore {
+				priv.RestoreCanonicalResponse(&canon)
+			}
+			respBytes = encodeResponse(ingressProto, canon)
+		}
 	}
 	row.Status = "HTTP 200"
 	row.LatencyMS = time.Since(start).Milliseconds()
@@ -383,45 +647,33 @@ func (g *Gateway) chatOnce(w http.ResponseWriter, body *countingReader, up *Upst
 	return row
 }
 
-func fromAnthropic(respBytes []byte, fallbackModel string) []byte {
-	var in struct {
-		ID      string `json:"id"`
-		Model   string `json:"model"`
-		Content []struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		StopReason string `json:"stop_reason"`
-		Usage      *struct {
-			InputTokens  int64 `json:"input_tokens"`
-			OutputTokens int64 `json:"output_tokens"`
-		} `json:"usage"`
+func usageFromCanonical(reqID string, start time.Time, model, source string, proto Protocol, respBytes []byte, cfg *Config) UsageRow {
+	row := UsageRow{RequestID: reqID, TS: start.UnixMilli(), Model: model, Source: source, Requests: 1}
+	canon, err := decodeResponse(proto, respBytes, model)
+	if err == nil {
+		if canon.Model != "" {
+			row.Model = canon.Model
+		}
+		row.InputTokens = canon.Usage.InputTokens
+		row.OutputTokens = canon.Usage.OutputTokens
+		row.CacheRead = canon.Usage.CacheRead
+		row.CacheWrite = canon.Usage.CacheWrite
+		row.Reasoning = canon.Usage.Reasoning
 	}
-	if err := json.Unmarshal(respBytes, &in); err != nil {
+	if row.InputTokens == 0 && row.OutputTokens == 0 {
+		row.Estimated = true
+		row.OutputTokens = int64(len(respBytes) / 4)
+	}
+	row.CostUSD = costUSD(cfg, row.Model, row.InputTokens, row.OutputTokens, row.CacheRead, row.CacheWrite)
+	return row
+}
+
+func fromAnthropic(respBytes []byte, fallbackModel string) []byte {
+	canon, err := decodeAnthropicResponse(respBytes, fallbackModel)
+	if err != nil {
 		return respBytes
 	}
-	text := ""
-	for _, c := range in.Content {
-		text += c.Text
-	}
-	model := in.Model
-	if model == "" {
-		model = fallbackModel
-	}
-	out := map[string]any{
-		"id": in.ID, "object": "chat.completion", "created": time.Now().Unix(), "model": model,
-		"choices": []any{map[string]any{
-			"index": 0, "message": map[string]any{"role": "assistant", "content": text},
-			"finish_reason": in.StopReason,
-		}},
-	}
-	if in.Usage != nil {
-		out["usage"] = map[string]any{
-			"prompt_tokens": in.Usage.InputTokens, "completion_tokens": in.Usage.OutputTokens,
-			"total_tokens": in.Usage.InputTokens + in.Usage.OutputTokens,
-		}
-	}
-	b, _ := json.Marshal(out)
-	return b
+	return encodeOpenAIChatResponse(canon)
 }
 
 func usageFromAnthropic(reqID string, start time.Time, model, source string, respBytes []byte, cfg *Config) UsageRow {
@@ -502,8 +754,9 @@ func usageFromResponse(reqID string, start time.Time, model, source string,
 
 // ---------- 真流式 SSE ----------
 
-func (g *Gateway) chatStream(w http.ResponseWriter, body *countingReader, up *Upstream, cfg *Config,
-	reqID string, start time.Time, model, source string, trace *Attempt) UsageRow {
+func (g *Gateway) chatStreamProto(w http.ResponseWriter, body *countingReader, up *Upstream, cfg *Config,
+	reqID string, start time.Time, model, source string, ingressProto Protocol, trace *Attempt,
+	priv *PrivacySession, needRestore bool) UsageRow {
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -512,129 +765,85 @@ func (g *Gateway) chatStream(w http.ResponseWriter, body *countingReader, up *Up
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
-	// 首个带增量内容的 SSE 帧到达时刻就是 TTFT；观测页靠它算「首字延迟」。
 	markFirstToken := func() {
 		if trace != nil && trace.TTFTMS == 0 {
 			trace.TTFTMS = time.Since(start).Milliseconds()
 		}
 	}
 
-	emit := func(v any) {
-		b, _ := json.Marshal(v)
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-		if flusher != nil {
-			flusher.Flush()
+	upProto := normalizeProtocol(up.Kind)
+	passthrough := ingressProto == upProto && !needRestore
+	parser := newStreamParser(upProto, model)
+	var emitter *streamEmitter
+	var restorer *streamRestorer
+	if !passthrough {
+		emitter = newStreamEmitter(ingressProto, w, reqID, model)
+		if needRestore {
+			restorer = newStreamRestorer(priv)
 		}
-	}
-	chunk := func(delta string, finish any, usage any) {
-		payload := map[string]any{
-			"id": "chatcmpl-" + reqID[:8], "object": "chat.completion.chunk",
-			"created": start.Unix(), "model": model,
-			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": delta}, "finish_reason": finish}},
-		}
-		if usage != nil {
-			payload["choices"] = []any{}
-			payload["usage"] = usage
-		}
-		emit(payload)
 	}
 
 	row := UsageRow{RequestID: reqID, TS: start.UnixMilli(), Model: model, Source: source,
 		Requests: 1, Status: "stream"}
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	eventName := ""
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	charCount := 0
 	gotUsage := false
 
 	for scanner.Scan() {
 		line := scanner.Text()
-		if up.Kind == "anthropic" {
-			if strings.HasPrefix(line, "event: ") {
-				eventName = strings.TrimPrefix(line, "event: ")
-				continue
+		events := parser.ParseLine(line)
+		for _, ev := range events {
+			if ev.Model != "" {
+				row.Model = ev.Model
 			}
-			if !strings.HasPrefix(line, "data: ") {
-				continue
+			if ev.Type == "text_delta" || ev.Type == "thinking_delta" || ev.Type == "tool_start" {
+				charCount += len(ev.Text) + len(ev.ArgsDelta)
+				markFirstToken()
 			}
-			var ev map[string]any
-			data := strings.TrimPrefix(line, "data: ")
-			if json.Unmarshal([]byte(data), &ev) != nil {
-				continue
-			}
-			switch eventName {
-			case "message_start":
-				if m, ok := ev["message"].(map[string]any); ok {
-					if u, ok := m["usage"].(map[string]any); ok {
-						row.InputTokens = jsonInt(u["input_tokens"])
-						row.CacheRead = jsonInt(u["cache_read_input_tokens"])
-						row.CacheWrite = jsonInt(u["cache_creation_input_tokens"])
-						if m2, ok := m["model"].(string); ok && m2 != "" {
-							row.Model = m2
-						}
-						gotUsage = true
-					}
-				}
-			case "content_block_delta":
-				if d, ok := ev["delta"].(map[string]any); ok {
-					text, _ := d["text"].(string)
-					charCount += len(text)
-					markFirstToken()
-					chunk(text, nil, nil)
-				}
-			case "message_delta":
-				if u, ok := ev["usage"].(map[string]any); ok {
-					row.OutputTokens = jsonInt(u["output_tokens"])
+			if ev.Usage != nil {
+				row.InputTokens = ev.Usage.InputTokens
+				row.OutputTokens = ev.Usage.OutputTokens
+				row.CacheRead = ev.Usage.CacheRead
+				row.CacheWrite = ev.Usage.CacheWrite
+				row.Reasoning = ev.Usage.Reasoning
+				if row.InputTokens > 0 || row.OutputTokens > 0 {
 					gotUsage = true
 				}
-				chunk("", "stop", nil)
 			}
-			continue
-		}
-
-		// OpenAI 兼容上游：原样转发 SSE 帧，同时抓取末尾 usage
-		_, _ = fmt.Fprintf(w, "%s\n", line)
-		if flusher != nil {
-			flusher.Flush()
-		}
-		if strings.Contains(line, "\"delta\"") {
-			markFirstToken()
-		}
-		if !strings.HasPrefix(line, "data: ") || strings.Contains(line, "[DONE]") {
-			continue
-		}
-		var c struct {
-			Model string `json:"model"`
-			Usage *struct {
-				PromptTokens     int64 `json:"prompt_tokens"`
-				CompletionTokens int64 `json:"completion_tokens"`
-				PromptDetails    *struct {
-					CachedTokens int64 `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-			} `json:"usage"`
-		}
-		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &c) == nil && c.Usage != nil {
-			if c.Model != "" {
-				row.Model = c.Model
+			if emitter != nil {
+				if restorer != nil {
+					if ev.Type == "text_delta" || ev.Type == "thinking_delta" {
+						ev.Text = restorer.Push(ev.Text)
+						if ev.Text == "" {
+							continue
+						}
+					} else if ev.Type == "tool_delta" {
+						ev.ArgsDelta = priv.RestoreString(ev.ArgsDelta)
+					} else if ev.Type == "done" {
+						if rem := restorer.Flush(); rem != "" {
+							emitter.Emit(CanonicalStreamEvent{Type: "text_delta", Text: rem, Model: ev.Model})
+						}
+					}
+				}
+				emitter.Emit(ev)
 			}
-			row.InputTokens = c.Usage.PromptTokens
-			row.OutputTokens = c.Usage.CompletionTokens
-			if c.Usage.PromptDetails != nil {
-				row.CacheRead = c.Usage.PromptDetails.CachedTokens
+		}
+		if passthrough {
+			_, _ = fmt.Fprintf(w, "%s\n", line)
+			if flusher != nil {
+				flusher.Flush()
 			}
-			gotUsage = true
 		}
 	}
 
-	if up.Kind == "anthropic" {
-		chunk("", nil, map[string]any{
-			"prompt_tokens": row.InputTokens, "completion_tokens": row.OutputTokens,
-			"total_tokens": row.InputTokens + row.OutputTokens,
-		})
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
+	if emitter != nil {
+		if restorer != nil {
+			if rem := restorer.Flush(); rem != "" {
+				emitter.Emit(CanonicalStreamEvent{Type: "text_delta", Text: rem, Model: row.Model})
+			}
 		}
+		emitter.Finish()
 	}
 	if !gotUsage {
 		row.Estimated = true

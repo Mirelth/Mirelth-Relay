@@ -202,15 +202,29 @@ func floatOf(v any) float64 {
 
 func opencodeScanners() []Scanner {
 	home := homeDir()
+	ocConfig := filepath.Join(home, ".config/opencode/opencode.jsonc")
+	if !exists(ocConfig) {
+		alt := filepath.Join(appDataDir(), "opencode/opencode.jsonc")
+		if exists(alt) {
+			ocConfig = alt
+		}
+	}
+	ocData := filepath.Join(home, ".local/share/opencode")
+	if !exists(ocData) {
+		alt := filepath.Join(localAppDataDir(), "opencode")
+		if exists(alt) {
+			ocData = alt
+		}
+	}
 	return []Scanner{
 		opencodeScanner{
 			id: "opencode", name: "OpenCode", vendor: "SST / OpenCode", color: "#f97316",
-			configPath:   filepath.Join(home, ".config/opencode/opencode.jsonc"),
-			dataDir:      filepath.Join(home, ".local/share/opencode"),
-			configAppDir: filepath.Join(home, "Library/Application Support/ai.opencode.desktop"),
+			configPath:   ocConfig,
+			dataDir:      ocData,
+			configAppDir: filepath.Join(appDataDir(), "ai.opencode.desktop"),
 			installBins:  []string{"opencode"},
 			installProbes: append([]string{filepath.Join(home, ".opencode/bin/opencode")},
-				appPaths("OpenCode.app")...),
+				desktopAppPaths([]string{"OpenCode.app"}, []string{"OpenCode/OpenCode.exe"})...),
 		},
 		opencodeScanner{
 			id: "loomy", name: "Loomy OpenCode", vendor: "iFlytek", color: "#06b6d4",

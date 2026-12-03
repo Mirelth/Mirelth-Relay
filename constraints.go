@@ -7,8 +7,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var constraintsMu sync.Mutex
 
 // 约束与信任度（对应 src/main/{constraints,trust-scoring}.ts）。
 
@@ -247,11 +251,14 @@ func checkConstraint(c AgentConstraint, ctx ConstraintContext) *ConstraintViolat
 	}
 }
 
-// validateConstraints 返回该智能体当前所有违反项。
+// validateConstraints 返回该智能体/模型/全局(*)当前所有违反项。
 func validateConstraints(agentID string, ctx ConstraintContext) []ConstraintViolation {
 	out := []ConstraintViolation{}
 	for _, c := range getConstraints() {
-		if c.AgentID != agentID || !c.Enabled {
+		if !c.Enabled {
+			continue
+		}
+		if c.AgentID != agentID && c.AgentID != "*" && (ctx.Model == "" || c.AgentID != ctx.Model) {
 			continue
 		}
 		if v := checkConstraint(c, ctx); v != nil {
@@ -259,6 +266,17 @@ func validateConstraints(agentID string, ctx ConstraintContext) []ConstraintViol
 		}
 	}
 	return out
+}
+
+func (a *App) ListConstraintViolations(limit int) string {
+	if a.store == nil {
+		return "[]"
+	}
+	rows, err := a.store.RecentViolations(limit)
+	if err != nil {
+		return "[]"
+	}
+	return toJSON(rows)
 }
 
 // handleViolation 把违反项翻译成「是否放行 + 给用户看的话」。
@@ -319,6 +337,8 @@ func (a *App) AgentTrustScore(agentID string) string {
 
 // updateTrustScore：信任度 = 成功率*0.7 + 时间因子*0.3（1 分钟内完成为满分）。
 func updateTrustScore(agentID string, success bool, durationMS float64) TrustScore {
+	constraintsMu.Lock()
+	defer constraintsMu.Unlock()
 	scores := getTrustScores()
 	var target *TrustScore
 	for i := range scores {
@@ -363,6 +383,8 @@ func (a *App) UpdateTrust(agentID string, success bool, durationMS float64) stri
 }
 
 func recordFrictionPoint(point FrictionPoint) {
+	constraintsMu.Lock()
+	defer constraintsMu.Unlock()
 	points := readJSONList[FrictionPoint](frictionPointsPath())
 	points = append(points, point)
 	if len(points) > 1000 {
@@ -405,14 +427,17 @@ func (a *App) RankByTrust(agentIDs []string) string {
 	return toJSON(out)
 }
 
-// randomSuffix 给 id 补一段随机尾巴，避免同一毫秒内创建的两条记录撞 id。
+var randomIDSeq uint64
+
+// randomSuffix 给 id 补一段唯一尾巴，避免同一毫秒/纳秒内创建的两条记录撞 id（Windows 时钟粒度较粗）。
 func randomSuffix() string {
 	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-	n := time.Now().UnixNano()
+	seq := atomic.AddUint64(&randomIDSeq, 1)
+	n := uint64(time.Now().UnixNano()) ^ (seq * 0x9e3779b97f4a7c15)
 	out := make([]byte, 7)
 	for i := range out {
-		out[i] = alphabet[n%int64(len(alphabet))]
-		n /= int64(len(alphabet))
+		out[i] = alphabet[n%uint64(len(alphabet))]
+		n /= uint64(len(alphabet))
 	}
 	return string(out)
 }

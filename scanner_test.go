@@ -457,3 +457,25 @@ insert into session values ('s1','/Users/x/oc-project','{"id":"deepseek-v4.1-fla
 		t.Fatalf("jsonc config should parse: %#v", snap.Configs)
 	}
 }
+
+func TestGenericKiroCopilotAndAntigravity(t *testing.T) {
+	home := fakeHome(t)
+	t.Setenv("PATH", t.TempDir())
+	mkfile(t, filepath.Join(home, ".kiro/settings/mcp.json"), `{"mcpServers":{"fetch":{"url":"https://kiro.local/mcp"}}}`)
+	mkfile(t, filepath.Join(home, ".copilot/config.json"), `{"model":"gpt-5"}`)
+	mkfile(t, filepath.Join(home, ".gemini/antigravity/mcp_config.json"), `{"mcpServers":{"local":{"command":"node","args":["a.js"]}}}`)
+	mkfile(t, filepath.Join(home, ".agents/skills/my-skill/SKILL.md"), "---\nname: my-skill\ndescription: test\n---\n")
+
+	kiro := scanAll("kiro").Snapshots[0]
+	if !kiro.Info.Detected || len(kiro.MCPServers) != 1 || kiro.MCPServers[0].Name != "fetch" {
+		t.Fatalf("kiro = %+v", kiro)
+	}
+	cop := scanAll("copilot-cli").Snapshots[0]
+	if !cop.Info.Detected || cop.Info.Vendor != "GitHub" {
+		t.Fatalf("copilot = %+v", cop)
+	}
+	agy := scanAll("antigravity").Snapshots[0]
+	if !agy.Info.Detected || len(agy.Skills) != 1 || agy.Skills[0].Name != "my-skill" || len(agy.MCPServers) != 1 {
+		t.Fatalf("antigravity = %+v", agy)
+	}
+}

@@ -360,3 +360,121 @@ func TestEnvKeyPart(t *testing.T) {
 		}
 	}
 }
+
+func TestWireAndRestoreMainstreamAgents(t *testing.T) {
+	home := fakeHome(t)
+	mkfile(t, filepath.Join(home, ".claude/settings.json"), `{"hooks":{"Stop":[]}}`)
+	mkfile(t, filepath.Join(home, ".codex/config.toml"), "# user comment\nmodel = \"o3\"\n")
+	mkfile(t, filepath.Join(home, ".gemini/.env"), "# keep comment\nOTHER=1\n")
+	mkfile(t, filepath.Join(home, ".config/opencode/opencode.jsonc"), "{\n  // keep comment\n  \"provider\": {}\n}\n")
+
+	cfg := defaultConfig()
+	cfg.Port = 8799
+	cfg.APIKey = "atgw-wire-test"
+	app := &App{cfg: cfg}
+
+	// 1. Claude Code
+	var res ApplyResult
+	_ = json.Unmarshal([]byte(app.WireAgentToGateway("claude-code", "group/daily")), &res)
+	if !res.OK || res.BackupPath == "" {
+		t.Fatalf("claude wire failed: %+v", res)
+	}
+	cCfg := readJSON(filepath.Join(home, ".claude/settings.json"))
+	if cCfg["hooks"] == nil || cCfg["model"] != "group/daily" {
+		t.Fatalf("claude settings = %+v", cCfg)
+	}
+	if env := cCfg["env"].(map[string]any); env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:8799" || env["ANTHROPIC_AUTH_TOKEN"] != "atgw-wire-test" {
+		t.Fatalf("claude env = %+v", env)
+	}
+
+	// 2. Codex TOML (comments preserved)
+	_ = json.Unmarshal([]byte(app.WireAgentToGateway("codex", "gpt-5")), &res)
+	if !res.OK {
+		t.Fatalf("codex wire failed: %+v", res)
+	}
+	rawToml, _ := readText(filepath.Join(home, ".codex/config.toml"))
+	if !strings.Contains(rawToml, "# user comment") || !strings.Contains(rawToml, `model_provider = "relay"`) {
+		t.Fatalf("codex toml = %s", rawToml)
+	}
+
+	// 3. Gemini .env
+	_ = json.Unmarshal([]byte(app.WireAgentToGateway("gemini-cli", "")), &res)
+	if !res.OK {
+		t.Fatalf("gemini wire failed: %+v", res)
+	}
+	rawEnv, _ := readText(filepath.Join(home, ".gemini/.env"))
+	if !strings.Contains(rawEnv, "# keep comment") || !strings.Contains(rawEnv, "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8799") {
+		t.Fatalf("gemini env = %s", rawEnv)
+	}
+
+	// 4. OpenCode JSONC (comments preserved)
+	_ = json.Unmarshal([]byte(app.WireAgentToGateway("opencode", "deepseek-chat")), &res)
+	if !res.OK {
+		t.Fatalf("opencode wire failed: %+v", res)
+	}
+	rawOC, _ := readText(filepath.Join(home, ".config/opencode/opencode.jsonc"))
+	if !strings.Contains(rawOC, "// keep comment") || !strings.Contains(rawOC, "relay/deepseek-chat") {
+		t.Fatalf("opencode jsonc = %s", rawOC)
+	}
+
+	// 5. List & Restore backup + reject traversal
+	var baks []AgentBackupInfo
+	_ = json.Unmarshal([]byte(app.ListAgentBackups("claude-code")), &baks)
+	if len(baks) != 1 {
+		t.Fatalf("backups = %+v", baks)
+	}
+	var badRestore ApplyResult
+	_ = json.Unmarshal([]byte(app.RestoreAgentBackup("claude-code", filepath.Join(home, ".codex/config.toml"))), &badRestore)
+	if badRestore.OK {
+		t.Fatalf("path traversal restore must fail: %+v", badRestore)
+	}
+	var okRestore ApplyResult
+	_ = json.Unmarshal([]byte(app.RestoreAgentBackup("claude-code", "")), &okRestore)
+	if !okRestore.OK {
+		t.Fatalf("restore failed: %+v", okRestore)
+	}
+	restored := readJSON(filepath.Join(home, ".claude/settings.json"))
+	if _, hasEnv := restored["env"]; hasEnv {
+		t.Fatalf("restored config should not have injected env: %+v", restored)
+	}
+}
+
+func TestWireExpandedLongTailAgentsAndMcpTargets(t *testing.T) {
+	home := fakeHome(t)
+	mkfile(t, filepath.Join(home, ".aider.conf.yml"), "# keep aider comment\ndark-mode: true\n")
+	mkfile(t, zedConfigPath(), "{\n  // keep zed comment\n  \"theme\": \"One Dark\"\n}\n")
+	mkfile(t, filepath.Join(home, ".continue/config.json"), `{"models":[]}`)
+	mkfile(t, gooseConfigPath(), "# keep goose\n")
+	mkfile(t, filepath.Join(home, ".qwen/.env"), "# keep qwen\n")
+	mkfile(t, filepath.Join(home, ".codeium/windsurf/settings.json"), `{}`)
+	mkfile(t, filepath.Join(home, ".kiro/settings/cli.json"), `{}`)
+
+	cfg := defaultConfig()
+	cfg.Port = 8795
+	cfg.APIKey = "atgw-longtail"
+	app := &App{cfg: cfg}
+
+	for _, agent := range []string{"aider", "zed", "continue", "goose", "qwen-code", "windsurf", "kiro"} {
+		var res ApplyResult
+		_ = json.Unmarshal([]byte(app.WireAgentToGateway(agent, "deepseek-chat")), &res)
+		if !res.OK {
+			t.Fatalf("wire %s failed: %+v", agent, res)
+		}
+	}
+
+	aiderRaw, _ := readText(filepath.Join(home, ".aider.conf.yml"))
+	if !strings.Contains(aiderRaw, "# keep aider comment") || !strings.Contains(aiderRaw, "http://127.0.0.1:8795/v1") {
+		t.Fatalf("aider config unexpected:\n%s", aiderRaw)
+	}
+	zedRaw, _ := readText(zedConfigPath())
+	if !strings.Contains(zedRaw, "// keep zed comment") || !strings.Contains(zedRaw, "http://127.0.0.1:8795/v1") {
+		t.Fatalf("zed config unexpected:\n%s", zedRaw)
+	}
+
+	// Verify ListAppliers now lists >= 20 real agents + unsupported read-only ones
+	var apList []ApplierInfo
+	_ = json.Unmarshal([]byte(app.ListAppliers()), &apList)
+	if len(apList) < 20 {
+		t.Fatalf("expected >= 20 appliers, got %d", len(apList))
+	}
+}

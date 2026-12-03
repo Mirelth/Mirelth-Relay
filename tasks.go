@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -42,9 +44,18 @@ type Task struct {
 	Output         string    `json:"output,omitempty"`
 }
 
+var tasksMu sync.Mutex
+
 func tasksPath() string { return filepath.Join(configDir(), "tasks.json") }
+func queuePath() string { return filepath.Join(configDir(), "queue.json") }
 
 func getTasks() []Task {
+	tasksMu.Lock()
+	defer tasksMu.Unlock()
+	return getTasksUnlocked()
+}
+
+func getTasksUnlocked() []Task {
 	tasks := readJSONList[Task](tasksPath())
 	for i := range tasks {
 		if tasks[i].SubTasks == nil {
@@ -60,7 +71,11 @@ func getTasks() []Task {
 	return tasks
 }
 
-func saveTasks(tasks []Task) error { return writeJSONList(tasksPath(), tasks) }
+func saveTasks(tasks []Task) error {
+	tasksMu.Lock()
+	defer tasksMu.Unlock()
+	return writeJSONList(tasksPath(), tasks)
+}
 
 func (a *App) ListTasks() string { return toJSON(getTasks()) }
 
@@ -149,6 +164,8 @@ func (a *App) AssignSubTask(taskID, subTaskID, agentID string) string {
 func (a *App) MonitorTask(id string) string { return a.GetTask(id) }
 
 func (a *App) CancelTask(id string) string {
+	appQueue.cancelActive(id)
+	appQueue.remove(id)
 	tasks := getTasks()
 	for i := range tasks {
 		if tasks[i].ID != id {
@@ -192,63 +209,143 @@ func (a *App) ReadyTasks() string {
 	return toJSON(out)
 }
 
-// ---------- 队列（内存态） ----------
+// ---------- 队列（持久化 + 后台执行器） ----------
 
 type queueEntry struct {
-	taskID   string
-	priority int
+	TaskID   string `json:"taskId"`
+	Priority int    `json:"priority"`
+}
+
+type persistedQueue struct {
+	Entries []queueEntry `json:"entries"`
+	Paused  bool         `json:"paused"`
 }
 
 type taskQueue struct {
-	mu      sync.Mutex
-	entries []queueEntry
-	paused  bool
+	mu         sync.Mutex
+	entries    []queueEntry
+	paused     bool
+	running    bool
+	processing string
+	cancelFn   context.CancelFunc
+	stopCh     chan struct{}
+	wakeCh     chan struct{}
+	persist    bool
 }
 
 var appQueue = &taskQueue{}
 
-func (q *taskQueue) snapshot() (entries []queueEntry, paused bool) {
+func (q *taskQueue) saveLocked() {
+	if !q.persist {
+		return
+	}
+	_ = os.MkdirAll(configDir(), 0700)
+	b, err := json.MarshalIndent(persistedQueue{Entries: q.entries, Paused: q.paused}, "", "  ")
+	if err == nil {
+		_ = os.WriteFile(queuePath(), append(b, '\n'), 0600)
+	}
+}
+
+func (q *taskQueue) load() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return append([]queueEntry{}, q.entries...), q.paused
+	b, err := os.ReadFile(queuePath())
+	if err != nil {
+		return
+	}
+	var pq persistedQueue
+	if json.Unmarshal(b, &pq) == nil {
+		q.entries = pq.Entries
+		q.paused = pq.Paused
+	}
+}
+
+func (q *taskQueue) wake() {
+	q.mu.Lock()
+	ch := q.wakeCh
+	q.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (q *taskQueue) cancelActive(taskID string) {
+	q.mu.Lock()
+	if q.processing == taskID && q.cancelFn != nil {
+		q.cancelFn()
+	}
+	q.mu.Unlock()
+}
+
+func (q *taskQueue) remove(taskID string) {
+	q.mu.Lock()
+	kept := make([]queueEntry, 0, len(q.entries))
+	for _, e := range q.entries {
+		if e.TaskID != taskID {
+			kept = append(kept, e)
+		}
+	}
+	q.entries = kept
+	q.saveLocked()
+	q.mu.Unlock()
+}
+
+func (q *taskQueue) snapshot() (entries []queueEntry, paused bool, running bool, processing string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return append([]queueEntry{}, q.entries...), q.paused, q.running, q.processing
 }
 
 func (a *App) QueueStatus() string {
-	entries, paused := appQueue.snapshot()
+	entries, paused, running, processing := appQueue.snapshot()
 	queue := make([]string, 0, len(entries))
 	for _, e := range entries {
-		queue = append(queue, e.taskID)
+		queue = append(queue, e.TaskID)
+	}
+	var proc any
+	if processing != "" {
+		proc = processing
 	}
 	return toJSON(map[string]any{
-		"running": false, "paused": paused, "pending": len(entries),
-		"processing": nil, "queue": queue,
+		"running": running, "paused": paused, "pending": len(entries),
+		"processing": proc, "queue": queue,
 	})
 }
 
 func (a *App) QueueEnqueue(taskID string, priority int) string {
 	appQueue.mu.Lock()
-	defer appQueue.mu.Unlock()
+	found := false
 	for i, e := range appQueue.entries {
-		if e.taskID == taskID {
-			appQueue.entries[i].priority = priority
-			return toJSON(true)
+		if e.TaskID == taskID {
+			appQueue.entries[i].Priority = priority
+			found = true
+			break
 		}
 	}
-	appQueue.entries = append(appQueue.entries, queueEntry{taskID: taskID, priority: priority})
+	if !found {
+		appQueue.entries = append(appQueue.entries, queueEntry{TaskID: taskID, Priority: priority})
+	}
 	// 优先级大的排前面，同优先级保持入队顺序
 	for i := len(appQueue.entries) - 1; i > 0; i-- {
-		if appQueue.entries[i-1].priority < appQueue.entries[i].priority {
+		if appQueue.entries[i-1].Priority < appQueue.entries[i].Priority {
 			appQueue.entries[i-1], appQueue.entries[i] = appQueue.entries[i], appQueue.entries[i-1]
 			continue
 		}
 		break
 	}
+	appQueue.saveLocked()
+	appQueue.mu.Unlock()
+	appQueue.wake()
 	return toJSON(true)
 }
 
 func (a *App) QueuePause() string {
 	appQueue.mu.Lock()
 	appQueue.paused = true
+	appQueue.saveLocked()
 	appQueue.mu.Unlock()
 	return toJSON(true)
 }
@@ -256,24 +353,238 @@ func (a *App) QueuePause() string {
 func (a *App) QueueResume() string {
 	appQueue.mu.Lock()
 	appQueue.paused = false
+	appQueue.saveLocked()
 	appQueue.mu.Unlock()
+	appQueue.wake()
 	return toJSON(true)
 }
 
 func (a *App) QueueClear() string {
 	appQueue.mu.Lock()
 	appQueue.entries = nil
+	appQueue.saveLocked()
 	appQueue.mu.Unlock()
 	return toJSON(true)
 }
 
 func (a *App) QueueTaskIDs() string {
-	entries, _ := appQueue.snapshot()
+	entries, _, _, _ := appQueue.snapshot()
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, e.taskID)
+		out = append(out, e.TaskID)
 	}
 	return toJSON(out)
+}
+
+func (a *App) startQueueWorker() {
+	appQueue.mu.Lock()
+	if appQueue.running {
+		appQueue.mu.Unlock()
+		return
+	}
+	appQueue.persist = true
+	appQueue.running = true
+	stopCh := make(chan struct{})
+	wakeCh := make(chan struct{}, 4)
+	appQueue.stopCh = stopCh
+	appQueue.wakeCh = wakeCh
+	appQueue.mu.Unlock()
+
+	appQueue.load()
+
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			a.processNextQueuedTask(stopCh)
+			select {
+			case <-stopCh:
+				return
+			case <-wakeCh:
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+func (a *App) stopQueueWorker() {
+	appQueue.mu.Lock()
+	if !appQueue.running {
+		appQueue.mu.Unlock()
+		return
+	}
+	appQueue.running = false
+	if appQueue.cancelFn != nil {
+		appQueue.cancelFn()
+	}
+	if appQueue.stopCh != nil {
+		close(appQueue.stopCh)
+		appQueue.stopCh = nil
+	}
+	appQueue.wakeCh = nil
+	appQueue.mu.Unlock()
+}
+
+func (a *App) processNextQueuedTask(stopCh <-chan struct{}) {
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+	appQueue.mu.Lock()
+	if appQueue.paused || len(appQueue.entries) == 0 || appQueue.processing != "" {
+		appQueue.mu.Unlock()
+		return
+	}
+	tasks := getTasks()
+	byID := map[string]Task{}
+	for _, t := range tasks {
+		byID[t.ID] = t
+	}
+	pickedIdx := -1
+	for i, e := range appQueue.entries {
+		t, ok := byID[e.TaskID]
+		if !ok || t.Status == "completed" || t.Status == "cancelled" {
+			// 已无效的任务直接出队
+			appQueue.entries = append(appQueue.entries[:i], appQueue.entries[i+1:]...)
+			appQueue.saveLocked()
+			appQueue.mu.Unlock()
+			return
+		}
+		if dependenciesMet(t, byID) {
+			pickedIdx = i
+			break
+		}
+	}
+	if pickedIdx < 0 {
+		appQueue.mu.Unlock()
+		return
+	}
+	taskID := appQueue.entries[pickedIdx].TaskID
+	appQueue.entries = append(appQueue.entries[:pickedIdx], appQueue.entries[pickedIdx+1:]...)
+	ctx, cancel := context.WithCancel(context.Background())
+	appQueue.processing = taskID
+	appQueue.cancelFn = cancel
+	appQueue.saveLocked()
+	appQueue.mu.Unlock()
+
+	defer func() {
+		cancel()
+		appQueue.mu.Lock()
+		appQueue.processing = ""
+		appQueue.cancelFn = nil
+		appQueue.mu.Unlock()
+	}()
+
+	a.runQueuedTask(ctx, taskID)
+}
+
+func (a *App) runQueuedTask(ctx context.Context, taskID string) {
+	tasks := getTasks()
+	var task *Task
+	for i := range tasks {
+		if tasks[i].ID == taskID {
+			task = &tasks[i]
+			break
+		}
+	}
+	if task == nil {
+		return
+	}
+	task.Status = "running"
+	_ = saveTasks(tasks)
+
+	if len(task.SubTasks) == 0 {
+		if _, err := a.decomposeTask(taskID); err != nil {
+			tasks = getTasks()
+			for i := range tasks {
+				if tasks[i].ID == taskID {
+					tasks[i].Status = "failed"
+					tasks[i].Output = err.Error()
+					break
+				}
+			}
+			_ = saveTasks(tasks)
+			return
+		}
+	}
+
+	tasks = getTasks()
+	var current Task
+	for _, t := range tasks {
+		if t.ID == taskID {
+			current = t
+			break
+		}
+	}
+
+	if current.Mode == "parallel" {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 3)
+		for _, st := range current.SubTasks {
+			if st.Status == "completed" {
+				continue
+			}
+			subID := st.ID
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				a.executeSubTaskCtx(ctx, taskID, subID)
+			}()
+		}
+		wg.Wait()
+	} else {
+		for _, st := range current.SubTasks {
+			if ctx.Err() != nil {
+				break
+			}
+			if st.Status == "completed" {
+				continue
+			}
+			a.executeSubTaskCtx(ctx, taskID, st.ID)
+		}
+	}
+
+	// 汇总任务最终状态
+	tasks = getTasks()
+	for i := range tasks {
+		if tasks[i].ID != taskID {
+			continue
+		}
+		if tasks[i].Status == "cancelled" {
+			break
+		}
+		allDone, anyFailed := true, false
+		var outs []string
+		for _, st := range tasks[i].SubTasks {
+			if st.Status != "completed" {
+				allDone = false
+			}
+			if st.Status == "failed" {
+				anyFailed = true
+			}
+			if st.Output != "" {
+				outs = append(outs, st.Output)
+			}
+		}
+		if allDone && len(tasks[i].SubTasks) > 0 {
+			tasks[i].Status = "completed"
+			tasks[i].CompletedAt = time.Now().UnixMilli()
+		} else if anyFailed {
+			tasks[i].Status = "failed"
+		}
+		if len(outs) > 0 {
+			tasks[i].Output = strings.Join(outs, "\n---\n")
+		}
+		_ = saveTasks(tasks)
+		break
+	}
 }
 
 // ---------- 执行器：真调本进程网关 ----------
@@ -302,6 +613,10 @@ func (a *App) gatewayModel(preferred string) string {
 
 // callGateway 用本机网关做一次非流式补全；网关未启用或没上游时返回可读错误。
 func (a *App) callGateway(model, prompt string) (string, error) {
+	return a.callGatewayCtx(context.Background(), model, prompt)
+}
+
+func (a *App) callGatewayCtx(ctx context.Context, model, prompt string) (string, error) {
 	if model == "" {
 		return "", fmt.Errorf("尚未配置可用模型：请先在「网关」页添加上游账号")
 	}
@@ -323,7 +638,7 @@ func (a *App) callGateway(model, prompt string) (string, error) {
 		},
 		"max_tokens": 2048,
 	})
-	req, err := http.NewRequest(http.MethodPost, gatewayAddr(a.gw)+"/chat/completions", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayAddr(a.gw)+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
 		return "", err
 	}
@@ -446,36 +761,60 @@ func truncate(s string, n int) string {
 
 // ExecuteSubTask：约束校验 → 调网关 → 信任度回写；失败记摩擦点。
 func (a *App) ExecuteSubTask(taskID, subTaskID string) string {
-	tasks := getTasks()
-	ti := -1
+	return a.executeSubTaskCtx(context.Background(), taskID, subTaskID)
+}
+
+func (a *App) executeSubTaskCtx(ctx context.Context, taskID, subTaskID string) string {
+	tasksMu.Lock()
+	tasks := getTasksUnlocked()
+	ti, si := -1, -1
 	for i := range tasks {
 		if tasks[i].ID == taskID {
 			ti = i
+			for j := range tasks[i].SubTasks {
+				if tasks[i].SubTasks[j].ID == subTaskID {
+					si = j
+					break
+				}
+			}
 			break
 		}
 	}
 	if ti < 0 {
+		tasksMu.Unlock()
 		return toJSON(map[string]any{"error": "任务不存在"})
 	}
-	si := -1
-	for i := range tasks[ti].SubTasks {
-		if tasks[ti].SubTasks[i].ID == subTaskID {
-			si = i
-			break
-		}
-	}
 	if si < 0 {
+		tasksMu.Unlock()
 		return toJSON(map[string]any{"error": "子任务不存在"})
 	}
 
 	agent := tasks[ti].SubTasks[si].AssignedAgent
+	desc := tasks[ti].SubTasks[si].Description
+	model := a.gatewayModel(agent)
+	var tokensToday int64
+	var costToday float64
+	if a.store != nil {
+		tokensToday, costToday = a.store.TodayUsageSummary(model)
+		if tokensToday == 0 && agent != "" {
+			tokensToday, costToday = a.store.TodayUsageSummary(agent)
+		}
+	}
+	cctx := ConstraintContext{
+		Model:       model,
+		TokensToday: tokensToday,
+		CostToday:   costToday,
+		CurrentHour: time.Now().Hour(),
+		hasHour:     true,
+	}
 	warnings := []string{}
-	for _, v := range validateConstraints(agent, ConstraintContext{}) {
+	for _, v := range validateConstraints(agent, cctx) {
 		allowed, msg := handleViolation(v)
 		if !allowed {
 			tasks[ti].SubTasks[si].Status = "failed"
 			tasks[ti].SubTasks[si].Error = msg
-			_ = saveTasks(tasks)
+			_ = writeJSONList(tasksPath(), tasks)
+			tasksMu.Unlock()
 			return toJSON(map[string]any{"error": msg})
 		}
 		if msg != "" {
@@ -483,18 +822,39 @@ func (a *App) ExecuteSubTask(taskID, subTaskID string) string {
 		}
 	}
 
-	model := a.gatewayModel("")
 	tasks[ti].SubTasks[si].Status = "running"
 	tasks[ti].SubTasks[si].StartedAt = time.Now().UnixMilli()
-	_ = saveTasks(tasks)
+	_ = writeJSONList(tasksPath(), tasks)
+	tasksMu.Unlock()
 
 	started := time.Now()
-	output, err := a.callGateway(model, tasks[ti].SubTasks[si].Description)
+	output, err := a.callGatewayCtx(ctx, model, desc)
+
+	tasksMu.Lock()
+	tasks = getTasksUnlocked()
+	ti, si = -1, -1
+	for i := range tasks {
+		if tasks[i].ID == taskID {
+			ti = i
+			for j := range tasks[i].SubTasks {
+				if tasks[i].SubTasks[j].ID == subTaskID {
+					si = j
+					break
+				}
+			}
+			break
+		}
+	}
+	if ti < 0 || si < 0 {
+		tasksMu.Unlock()
+		return toJSON(map[string]any{"error": "任务或子任务已不存在"})
+	}
 	if err != nil {
 		tasks[ti].SubTasks[si].Status = "failed"
 		tasks[ti].SubTasks[si].Error = err.Error()
 		tasks[ti].SubTasks[si].CompletedAt = time.Now().UnixMilli()
-		_ = saveTasks(tasks)
+		_ = writeJSONList(tasksPath(), tasks)
+		tasksMu.Unlock()
 		updateTrustScore(agent, false, float64(time.Since(started).Milliseconds()))
 		recordFrictionPoint(FrictionPoint{
 			ID: "fp-" + randomSuffix(), AgentID: agent, TaskID: taskID,
@@ -509,7 +869,6 @@ func (a *App) ExecuteSubTask(taskID, subTaskID string) string {
 	tasks[ti].SubTasks[si].Status = "completed"
 	tasks[ti].SubTasks[si].Output = output
 	tasks[ti].SubTasks[si].CompletedAt = time.Now().UnixMilli()
-	// 子任务全完成则任务完成
 	allDone := true
 	for _, st := range tasks[ti].SubTasks {
 		if st.Status != "completed" {
@@ -521,7 +880,8 @@ func (a *App) ExecuteSubTask(taskID, subTaskID string) string {
 		tasks[ti].Status = "completed"
 		tasks[ti].CompletedAt = time.Now().UnixMilli()
 	}
-	_ = saveTasks(tasks)
+	_ = writeJSONList(tasksPath(), tasks)
+	tasksMu.Unlock()
 	updateTrustScore(agent, true, float64(time.Since(started).Milliseconds()))
 	return toJSON(map[string]any{"output": output})
 }

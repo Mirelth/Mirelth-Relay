@@ -1,12 +1,28 @@
 export async function call<T = any>(name: string, ...args: any[]): Promise<T | null> {
   const app = (window as any).go?.main?.App
-  if (!app || typeof app[name] !== 'function') return null
+  if (app && typeof app[name] === 'function') {
+    try {
+      const raw = await app[name](...args)
+      if (raw === null || raw === undefined) return null
+      return (typeof raw === 'string' ? JSON.parse(raw) : raw) as T
+    } catch (err) {
+      console.error('wails binding', name, err)
+      return null
+    }
+  }
   try {
-    const raw = await app[name](...args)
-    if (raw === null || raw === undefined) return null
-    return (typeof raw === 'string' ? JSON.parse(raw) : raw) as T
+    const res = await fetch(`/_relay/call/${encodeURIComponent(name)}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ args })
+    })
+    if (!res.ok) return null
+    const raw = await res.text()
+    if (!raw) return null
+    return JSON.parse(raw) as T
   } catch (err) {
-    console.error('wails binding', name, err)
+    console.error('web call', name, err)
     return null
   }
 }
@@ -14,12 +30,26 @@ export async function call<T = any>(name: string, ...args: any[]): Promise<T | n
 // RevealKey / RegenerateKey / ExportCSV 等返回的是原始字符串，不能按 JSON 解析。
 export async function callRaw(name: string, ...args: any[]): Promise<string | null> {
   const app = (window as any).go?.main?.App
-  if (!app || typeof app[name] !== 'function') return null
+  if (app && typeof app[name] === 'function') {
+    try {
+      const raw = await app[name](...args)
+      return raw == null ? null : String(raw)
+    } catch (err) {
+      console.error('wails binding', name, err)
+      return null
+    }
+  }
   try {
-    const raw = await app[name](...args)
-    return raw == null ? null : String(raw)
+    const res = await fetch(`/_relay/call/${encodeURIComponent(name)}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ args })
+    })
+    if (!res.ok) return null
+    return await res.text()
   } catch (err) {
-    console.error('wails binding', name, err)
+    console.error('web callRaw', name, err)
     return null
   }
 }

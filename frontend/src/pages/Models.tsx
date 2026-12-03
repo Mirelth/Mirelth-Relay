@@ -103,12 +103,48 @@ export default function Models(): React.JSX.Element {
   const [catalog, setCatalog] = useState<{ models: string[]; error?: string } | null>(null)
   const [catalogPicked, setCatalogPicked] = useState<Set<string>>(new Set())
   const [fetchingCatalog, setFetchingCatalog] = useState(false)
+  const [wireStatus, setWireStatus] = useState<{ ok: boolean; text: string } | null>(null)
+  const [wiringId, setWiringId] = useState('')
   const { refreshTick } = useRefresh()
 
   useEffect(() => {
     void window.api.listModelProfiles().then(setProfiles)
     void window.api.listAppliers().then(setAppliers)
   }, [refreshTick])
+
+  const handleWireGateway = async (agentId: string): Promise<void> => {
+    setWiringId(agentId)
+    try {
+      const res = await window.api.wireAgentToGateway(agentId, '')
+      setWireStatus({
+        ok: Boolean(res?.ok),
+        text: res?.ok
+          ? `${res.agentName || agentId}: ${res.message}${res.backupPath ? `（备份: ${res.backupPath}）` : ''}`
+          : `${res?.agentName || agentId}: ${res?.message || '接入失败'}`
+      })
+      void window.api.listAppliers().then(setAppliers)
+    } catch (err) {
+      setWireStatus({ ok: false, text: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setWiringId('')
+    }
+  }
+
+  const handleRestoreBackup = async (agentId: string): Promise<void> => {
+    setWiringId(agentId)
+    try {
+      const res = await window.api.restoreAgentBackup(agentId, '')
+      setWireStatus({
+        ok: Boolean(res?.ok),
+        text: `${res?.agentName || agentId}: ${res?.message || (res?.ok ? '已恢复' : '恢复失败')}`
+      })
+      void window.api.listAppliers().then(setAppliers)
+    } catch (err) {
+      setWireStatus({ ok: false, text: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setWiringId('')
+    }
+  }
 
   const startCreate = (): void => {
     setCatalog(null)
@@ -274,10 +310,18 @@ export default function Models(): React.JSX.Element {
       {/* 智能体支持情况 */}
       <div className="card overflow-hidden">
         <div
-          className="border-b px-4 py-3 text-sm font-medium"
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 text-sm font-medium"
           style={{ borderColor: 'var(--border)' }}
         >
-          各智能体自动配置支持情况
+          <span>各智能体自动配置支持情况（外科式无损接管 · 自动备份）</span>
+          {wireStatus && (
+            <span
+              className="text-xs font-normal"
+              style={{ color: wireStatus.ok ? 'var(--ok)' : 'var(--bad)' }}
+            >
+              {wireStatus.text}
+            </span>
+          )}
         </div>
         <table className="w-full text-sm">
           <thead>
@@ -289,6 +333,7 @@ export default function Models(): React.JSX.Element {
               <th className="px-4 py-2.5">支持程度</th>
               <th className="px-4 py-2.5">当前模型配置</th>
               <th className="px-4 py-2.5">说明</th>
+              <th className="px-4 py-2.5 text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -313,6 +358,27 @@ export default function Models(): React.JSX.Element {
                 </td>
                 <td className="px-4 py-2.5 text-xs" style={{ color: 'var(--muted)' }}>
                   {a.note || '—'}
+                </td>
+                <td className="px-4 py-2.5 text-right">
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      className="btn text-xs"
+                      disabled={(a.support === 'none' && !(a.note || '').includes('一键接入')) || wiringId === a.agentId}
+                      onClick={() => void handleWireGateway(a.agentId)}
+                      title="外科式写入本地网关地址，保留已有注释与其余配置并生成备份"
+                    >
+                      <Send size={11} />
+                      {wiringId === a.agentId ? '处理中…' : '一键接入 Relay'}
+                    </button>
+                    <button
+                      className="btn text-xs"
+                      disabled={a.support === 'none' || wiringId === a.agentId}
+                      onClick={() => void handleRestoreBackup(a.agentId)}
+                      title="恢复最近一次自动备份"
+                    >
+                      恢复备份
+                    </button>
+                  </div>
                 </td>
               </tr>
             ))}

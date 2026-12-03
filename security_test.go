@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -177,11 +178,13 @@ func TestRunSecurityScanSeverityAndPermissions(t *testing.T) {
 	if got := sevByPath["config.json"]; len(got) != 1 || got[0] != "medium" {
 		t.Fatalf("0600 config should only be medium: %v", got)
 	}
-	if got := kindByPath["loose.json"]; len(got) == 0 || !strings.Contains(strings.Join(got, "|"), "权限过宽") {
-		t.Fatalf("0644 config should report loose permissions: %v", got)
-	}
-	if got := kindByPath["writable.json"]; len(got) != 1 || got[0] != "任意用户可写" {
-		t.Fatalf("0666 finding = %v", got)
+	if runtime.GOOS != "windows" {
+		if got := kindByPath["loose.json"]; len(got) == 0 || !strings.Contains(strings.Join(got, "|"), "权限过宽") {
+			t.Fatalf("0644 config should report loose permissions: %v", got)
+		}
+		if got := kindByPath["writable.json"]; len(got) != 1 || got[0] != "任意用户可写" {
+			t.Fatalf("0666 finding = %v", got)
+		}
 	}
 	if _, ok := sevByPath["missing.json"]; ok {
 		t.Fatal("missing file must not produce findings")

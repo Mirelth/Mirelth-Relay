@@ -42,16 +42,18 @@ wails build -o relay
 ## 4. 上传与 latest.json
 
 应用内「检查更新」读取发行版的 `latest.json`（地址在 `config.go` 的 `defaultUpdateURL`，
-可在设置里覆盖）。模板见 `release/latest.json`，字段：
+可在设置里覆盖）。模板见 `release/latest.json`，推荐使用 `downloads` 字段（客户端同时也向后兼容 `assets` 别名 `darwin-arm64`/`darwin-x64`/`win-x64`/`linux-x64`）：
 
 ```json
 {
   "version": "1.4.0",
   "notes": "本次更新内容",
-  "assets": {
-    "darwin-arm64": "https://…/relay-1.4.0-arm64.dmg",
-    "win-x64": "https://…/relay-1.4.0-setup.exe",
-    "linux-x64": "https://…/relay-1.4.0.AppImage"
+  "publishedAt": "2026-12-03",
+  "downloads": {
+    "macArm": "https://…/relay-1.4.0-arm64.dmg",
+    "macIntel": "https://…/relay-1.4.0-x64.dmg",
+    "win": "https://…/relay-1.4.0-setup.exe",
+    "linux": "https://…/relay-1.4.0-x64.AppImage"
   }
 }
 ```

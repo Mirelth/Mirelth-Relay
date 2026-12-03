@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -99,6 +100,9 @@ func readYAML(p string) map[string]any {
 	var v any
 	if err := yaml.Unmarshal([]byte(text), &v); err != nil {
 		return nil
+	}
+	if v == nil {
+		return map[string]any{}
 	}
 	obj, _ := normalizeYAML(v).(map[string]any)
 	return obj
@@ -195,27 +199,64 @@ func dirSizeAt(p string, depth int) int64 {
 }
 
 // binSearchDirs 返回查找可执行文件的目录：PATH + CLI 工具常见安装位置。
-// 从 Finder/Dock 启动的 app 拿不到用户 shell 里的补充 PATH，所以必须自己兜这几条。
+// 从 Finder/Dock/桌面快捷方式启动的 app 拿不到用户 shell 里的补充 PATH，所以必须自己兜这几条。
 func binSearchDirs() []string {
 	dirs := []string{}
-	for _, d := range strings.Split(os.Getenv("PATH"), ":") {
+	rawPath := os.Getenv("PATH")
+	for _, d := range strings.Split(rawPath, string(os.PathListSeparator)) {
+		if runtime.GOOS == "windows" && !strings.Contains(rawPath, ";") && strings.Contains(d, ":/") {
+			for _, part := range strings.Split(d, ":/") {
+				if part != "" {
+					if strings.HasPrefix(part, "usr/") || strings.HasPrefix(part, "bin") {
+						dirs = append(dirs, "/"+part)
+					} else {
+						dirs = append(dirs, part)
+					}
+				}
+			}
+			continue
+		}
 		if d != "" {
 			dirs = append(dirs, d)
 		}
 	}
 	home := homeDir()
 	dirs = append(dirs,
-		filepath.Join(home, ".local/bin"),
-		filepath.Join(home, "go/bin"),
-		filepath.Join(home, ".cargo/bin"),
-		filepath.Join(home, ".npm-global/bin"),
-		filepath.Join(home, ".bun/bin"),
-		filepath.Join(home, ".volta/bin"),
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, "go", "bin"),
+		filepath.Join(home, ".cargo", "bin"),
+		filepath.Join(home, ".npm-global", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".volta", "bin"),
 		filepath.Join(home, "bin"),
-		"/opt/homebrew/bin",
-		"/usr/local/bin",
 	)
+	if runtime.GOOS == "windows" {
+		dirs = append(dirs,
+			filepath.Join(appDataDir(), "npm"),
+			filepath.Join(localAppDataDir(), "Programs"),
+			filepath.Join(localAppDataDir(), "Microsoft", "WinGet", "Links"),
+			filepath.Join(home, "scoop", "shims"),
+		)
+	} else {
+		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	}
 	return dirs
+}
+
+func windowsPathExts() []string {
+	if raw := os.Getenv("PATHEXT"); raw != "" {
+		out := []string{}
+		for _, ext := range strings.Split(raw, ";") {
+			ext = strings.TrimSpace(ext)
+			if ext != "" {
+				out = append(out, strings.ToLower(ext))
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []string{".exe", ".cmd", ".bat", ".com", ".ps1"}
 }
 
 // resolveBin 在 PATH 与常见目录里找可执行文件，找不到返回空串。
@@ -223,16 +264,25 @@ func resolveBin(name string) string {
 	if name == "" {
 		return ""
 	}
-	if strings.ContainsRune(name, os.PathSeparator) {
-		if isExecutable(name) {
-			return name
+	checkPath := func(candidate string) string {
+		if isExecutable(candidate) {
+			return candidate
+		}
+		if runtime.GOOS == "windows" && filepath.Ext(candidate) == "" {
+			for _, ext := range windowsPathExts() {
+				if isExecutable(candidate + ext) {
+					return candidate + ext
+				}
+			}
 		}
 		return ""
 	}
+	if strings.ContainsRune(name, os.PathSeparator) || strings.ContainsRune(name, '/') || filepath.VolumeName(name) != "" {
+		return checkPath(name)
+	}
 	for _, dir := range binSearchDirs() {
-		candidate := filepath.Join(dir, name)
-		if isExecutable(candidate) {
-			return candidate
+		if found := checkPath(filepath.Join(dir, name)); found != "" {
+			return found
 		}
 	}
 	return ""
@@ -243,12 +293,26 @@ func isExecutable(p string) bool {
 	if err != nil || st.IsDir() {
 		return false
 	}
+	if runtime.GOOS == "windows" {
+		// Windows 上没有 POSIX x bit；没有扩展名或常见可执行扩展名才视为可执行，
+		// 普通无扩展名空文件在有内容（shebang/PE）或匹配 PATHEXT 时有效。
+		ext := strings.ToLower(filepath.Ext(p))
+		for _, e := range windowsPathExts() {
+			if ext == e {
+				return true
+			}
+		}
+		return ext == "" && st.Size() > 0
+	}
 	return st.Mode()&0111 != 0
 }
 
 // findAppOnVolumes 在 /Volumes 下浅层（默认 ≤4 层、每层最多 150 个条目）找 .app 包。
 // 有人把绿色分发的应用直接放在挂载卷里跑，静态探测路径覆盖不到。
 func findAppOnVolumes(appName string, maxDepth int) string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
 	if maxDepth <= 0 {
 		maxDepth = 4
 	}

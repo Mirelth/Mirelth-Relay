@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"relay/internal/vault"
 )
 
 // Upstream 既是上游连接配置，也是账号池里的一个可路由账号：
@@ -23,19 +25,53 @@ type Upstream struct {
 
 	// Models 为该账号可服务的模型列表；留空时回落到 Model，Model 也留空则视为通配。
 	Models []string `json:"models,omitempty"`
+	// ModelMap 把客户端请求的模型名映射到该上游实际模型名（支持 "*" 通配）。
+	ModelMap map[string]string `json:"modelMap,omitempty"`
 	// Group 仅用于账号面板归类（同供应商的多条 key 可填同一个值）。
 	Group string `json:"group,omitempty"`
 	// Weight 为路由权重，0 视为 1；越大越优先被选中。
 	Weight int `json:"weight,omitempty"`
 	// MaxConcurrent 为单账号并发上限，0 视为不限。
-	MaxConcurrent int  `json:"maxConcurrent,omitempty"`
-	Enabled       bool `json:"enabled"`
+	MaxConcurrent int `json:"maxConcurrent,omitempty"`
+	// QuotaLimitTokens / QuotaLimitUSD 为单账号每日配额上限（0 表示不限）。
+	QuotaLimitTokens int64   `json:"quotaLimitTokens,omitempty"`
+	QuotaLimitUSD    float64 `json:"quotaLimitUsd,omitempty"`
+	// AuthSource 标记本机自动导入的凭证来源（如 claude-code/codex/gemini-cli），请求前自动检查刷新。
+	AuthSource    string `json:"authSource,omitempty"`
+	AuthExpiresAt int64  `json:"authExpiresAt,omitempty"`
+	Enabled       bool   `json:"enabled"`
+}
+
+// RouteTarget 是路由组里的一条候选目标（可按账号 ID 或账号分组展开，并可重写目标模型）。
+type RouteTarget struct {
+	AccountID   string `json:"accountId,omitempty"`
+	Group       string `json:"group,omitempty"`
+	TargetModel string `json:"targetModel,omitempty"`
+}
+
+// RoutingGroup 定义虚拟模型/路由组（支持精确名、通配模式或 group/<name>）。
+type RoutingGroup struct {
+	ID       string        `json:"id"`
+	Name     string        `json:"name"`
+	Pattern  string        `json:"pattern"`
+	Strategy string        `json:"strategy"` // priority | round-robin | weighted | quota-aware
+	Targets  []RouteTarget `json:"targets"`
+	Enabled  bool          `json:"enabled"`
+}
+
+// PrivacyConfig 控制网关出站隐私脱敏与响应回填。
+type PrivacyConfig struct {
+	Enabled           bool     `json:"enabled"`
+	MaskSecrets       bool     `json:"maskSecrets"`
+	MaskPII           bool     `json:"maskPii"`
+	RestoreInResponse bool     `json:"restoreInResponse"`
+	CustomPatterns    []string `json:"customPatterns,omitempty"`
 }
 
 const appVersion = "1.3.1"
 
 // configSchema 随配置结构升级递增，loadConfig 据此决定是否先备份再迁移。
-const configSchema = 2
+const configSchema = 3
 
 type Price struct {
 	Input      float64 `json:"input"`
@@ -45,13 +81,17 @@ type Price struct {
 }
 
 type Config struct {
-	SchemaVersion int              `json:"schemaVersion"`
-	Port          int              `json:"port"`
-	APIKey        string           `json:"apiKey"`
-	Upstreams     []Upstream       `json:"upstreams"`
-	RateUSDCNY    float64          `json:"rateUsdCny"`
-	Prices        map[string]Price `json:"prices"`
-	UpdateURL     string           `json:"updateUrl"`
+	SchemaVersion   int              `json:"schemaVersion"`
+	Port            int              `json:"port"`
+	APIKey          string           `json:"apiKey"`
+	Upstreams       []Upstream       `json:"upstreams"`
+	Groups          []RoutingGroup   `json:"groups,omitempty"`
+	SessionAffinity bool             `json:"sessionAffinity"`
+	AffinityTTLSec  int              `json:"affinityTtlSec"`
+	Privacy         PrivacyConfig    `json:"privacy"`
+	RateUSDCNY      float64          `json:"rateUsdCny"`
+	Prices          map[string]Price `json:"prices"`
+	UpdateURL       string           `json:"updateUrl"`
 }
 
 const defaultUpdateURL = "https://cnb.cool/WeiGuangXunTu/AgentTower/-/releases/latest/download/latest.json"
@@ -68,11 +108,7 @@ func defaultPrices() map[string]Price {
 }
 
 func configDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".relay"
-	}
-	return filepath.Join(home, ".relay")
+	return filepath.Join(homeDir(), ".relay")
 }
 
 func configPath() string { return filepath.Join(configDir(), "config.json") }
@@ -87,13 +123,22 @@ func newAPIKey() string {
 
 func defaultConfig() *Config {
 	return &Config{
-		SchemaVersion: configSchema,
-		Port:          8790,
-		APIKey:        newAPIKey(),
-		Upstreams:     []Upstream{},
-		RateUSDCNY:    7.2,
-		Prices:        defaultPrices(),
-		UpdateURL:     defaultUpdateURL,
+		SchemaVersion:   configSchema,
+		Port:            8790,
+		APIKey:          newAPIKey(),
+		Upstreams:       []Upstream{},
+		Groups:          []RoutingGroup{},
+		SessionAffinity: true,
+		AffinityTTLSec:  1800,
+		Privacy: PrivacyConfig{
+			Enabled:           false,
+			MaskSecrets:       true,
+			MaskPII:           false,
+			RestoreInResponse: true,
+		},
+		RateUSDCNY: 7.2,
+		Prices:     defaultPrices(),
+		UpdateURL:  defaultUpdateURL,
 	}
 }
 
@@ -111,6 +156,7 @@ func loadConfig() (*Config, string, error) {
 	if err := json.Unmarshal(b, cfg); err != nil {
 		return nil, "", err
 	}
+	cfg.unsealSecrets(configDir())
 	older := cfg.SchemaVersion < configSchema
 	cfg.applyDefaults()
 	if !older {
@@ -128,6 +174,7 @@ func loadConfig() (*Config, string, error) {
 
 // applyDefaults 补齐缺失字段，并把 schema 之前的扁平上游规范化成账号池成员。
 func (c *Config) applyDefaults() {
+	wasOlder := c.SchemaVersion < configSchema
 	if c.Port == 0 {
 		c.Port = 8790
 	}
@@ -146,6 +193,19 @@ func (c *Config) applyDefaults() {
 	if c.Upstreams == nil {
 		c.Upstreams = []Upstream{}
 	}
+	if c.Groups == nil {
+		c.Groups = []RoutingGroup{}
+	}
+	if c.AffinityTTLSec <= 0 {
+		c.AffinityTTLSec = 1800
+	}
+	if wasOlder {
+		c.SessionAffinity = true
+		if !c.Privacy.MaskSecrets && !c.Privacy.MaskPII && !c.Privacy.RestoreInResponse {
+			c.Privacy.MaskSecrets = true
+			c.Privacy.RestoreInResponse = true
+		}
+	}
 	for i := range c.Upstreams {
 		u := &c.Upstreams[i]
 		if u.Kind == "" {
@@ -163,26 +223,85 @@ func backupConfigFile(original []byte) error {
 	return os.WriteFile(path, original, 0600)
 }
 
+func (c *Config) unsealSecrets(dir string) {
+	c.APIKey = vault.Unseal(dir, c.APIKey)
+	for i := range c.Upstreams {
+		c.Upstreams[i].APIKey = vault.Unseal(dir, c.Upstreams[i].APIKey)
+	}
+}
+
 func (c *Config) save() error {
-	if err := os.MkdirAll(configDir(), 0700); err != nil {
+	dir := configDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(c, "", "  ")
+	toDisk := c.clone()
+	toDisk.APIKey = vault.Seal(dir, toDisk.APIKey)
+	for i := range toDisk.Upstreams {
+		toDisk.Upstreams[i].APIKey = vault.Seal(dir, toDisk.Upstreams[i].APIKey)
+	}
+	b, err := json.MarshalIndent(toDisk, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(configPath(), append(b, '\n'), 0600)
 }
 
-func (c *Config) public() Config {
-	out := *c
-	out.APIKey = maskKey(out.APIKey)
-	ups := make([]Upstream, len(out.Upstreams))
-	copy(ups, out.Upstreams)
-	for i := range ups {
-		ups[i].APIKey = maskKey(ups[i].APIKey)
+func (c *Config) clone() *Config {
+	if c == nil {
+		return defaultConfig()
 	}
-	out.Upstreams = ups
+	out := *c
+	if c.Upstreams != nil {
+		out.Upstreams = make([]Upstream, len(c.Upstreams))
+		for i, u := range c.Upstreams {
+			if u.Models != nil {
+				u.Models = append([]string(nil), u.Models...)
+			}
+			if u.ModelMap != nil {
+				mm := make(map[string]string, len(u.ModelMap))
+				for k, v := range u.ModelMap {
+					mm[k] = v
+				}
+				u.ModelMap = mm
+			}
+			out.Upstreams[i] = u
+		}
+	} else {
+		out.Upstreams = []Upstream{}
+	}
+	if c.Groups != nil {
+		out.Groups = make([]RoutingGroup, len(c.Groups))
+		for i, g := range c.Groups {
+			if g.Targets != nil {
+				g.Targets = append([]RouteTarget(nil), g.Targets...)
+			}
+			out.Groups[i] = g
+		}
+	} else {
+		out.Groups = []RoutingGroup{}
+	}
+	if c.Privacy.CustomPatterns != nil {
+		out.Privacy.CustomPatterns = append([]string(nil), c.Privacy.CustomPatterns...)
+	}
+	if c.Prices != nil {
+		prices := make(map[string]Price, len(c.Prices))
+		for k, v := range c.Prices {
+			prices[k] = v
+		}
+		out.Prices = prices
+	} else {
+		out.Prices = defaultPrices()
+	}
+	return &out
+}
+
+func (c *Config) public() Config {
+	out := *c.clone()
+	out.APIKey = maskKey(out.APIKey)
+	for i := range out.Upstreams {
+		out.Upstreams[i].APIKey = maskKey(out.Upstreams[i].APIKey)
+	}
 	return out
 }
 
@@ -219,9 +338,14 @@ func (u *Upstream) serves(model string) bool {
 	if model == "" {
 		return true
 	}
+	for k := range u.ModelMap {
+		if k == "*" || strings.EqualFold(k, model) {
+			return true
+		}
+	}
 	if len(u.Models) > 0 {
 		for _, m := range u.Models {
-			if strings.EqualFold(m, model) {
+			if m == "*" || strings.EqualFold(m, model) {
 				return true
 			}
 		}
@@ -234,6 +358,19 @@ func (u *Upstream) serves(model string) bool {
 	return true
 }
 
+// resolveModel 根据账号的 ModelMap 把请求模型名映射为上游实际模型名。
+func (u *Upstream) resolveModel(requested string) string {
+	for k, v := range u.ModelMap {
+		if strings.EqualFold(k, requested) && v != "" {
+			return v
+		}
+	}
+	if v := u.ModelMap["*"]; v != "" {
+		return v
+	}
+	return requested
+}
+
 // weight 返回路由权重，0 视为 1，避免权重字段缺失的旧配置被排到所有账号之后。
 func (u *Upstream) weight() int {
 	if u.Weight <= 0 {
@@ -244,13 +381,28 @@ func (u *Upstream) weight() int {
 
 // servedModels 汇总该账号声明的模型（面板与 /v1/models 用）。
 func (u *Upstream) servedModels() []string {
+	out := []string{}
+	seen := map[string]bool{}
+	add := func(m string) {
+		if m != "" && m != "*" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
 	if len(u.Models) > 0 {
-		return u.Models
+		for _, m := range u.Models {
+			add(m)
+		}
+	} else if u.Model != "" {
+		add(u.Model)
 	}
-	if u.Model != "" {
-		return []string{u.Model}
+	for k := range u.ModelMap {
+		add(k)
 	}
-	return nil
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // 按模型名最长子串匹配内置单价，返回每百万 token 的美元价格。

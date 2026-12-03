@@ -498,6 +498,136 @@ export interface GwRequestLogEntry {
   error?: string
 }
 
+// ---------- Gateway Routing / Privacy / Auth / Library ----------
+
+export interface RouteTarget {
+  accountId?: string
+  group?: string
+  targetModel?: string
+}
+
+export interface RoutingGroup {
+  id: string
+  name: string
+  pattern: string
+  strategy: 'priority' | 'round-robin' | 'weighted' | 'quota-aware'
+  targets: RouteTarget[]
+  enabled: boolean
+}
+
+export interface PrivacyConfig {
+  enabled: boolean
+  maskSecrets: boolean
+  maskPii: boolean
+  restoreInResponse: boolean
+  customPatterns?: string[]
+}
+
+export interface DiscoveredAuth {
+  sourceId: string
+  label: string
+  providerKind: string
+  baseURL: string
+  defaultModels: string[]
+  filePath: string
+  detected: boolean
+  tokenMasked?: string
+  expiresAt?: number
+  expired?: boolean
+  hasRefresh?: boolean
+  accountHint?: string
+  alreadyImported: boolean
+}
+
+export interface ViolationRecord {
+  id: number
+  ts: number
+  agent: string
+  model: string
+  ruleId: string
+  type: string
+  action: 'block' | 'warn' | string
+  message: string
+}
+
+export interface LibraryMCP {
+  name: string
+  transport: 'http' | 'stdio'
+  endpoint?: string
+  command?: string
+  args?: string[]
+  headers?: Record<string, string>
+  enabled: boolean
+}
+
+export interface LibraryState {
+  sharedMcp: LibraryMCP[]
+  sharedInstructions: string
+  updatedAt?: string
+}
+
+export interface MemoryEntry {
+  key: string
+  value: string
+  tags?: string
+  updatedAt: number
+}
+
+export interface AgentBackupInfo {
+  path: string
+  name: string
+  createdAt: string
+}
+
+export interface AgentApplyResult {
+  agentId: string
+  agentName: string
+  ok: boolean
+  message: string
+  backupPath?: string
+}
+
+export interface QueueStatus {
+  running: boolean
+  paused: boolean
+  pending: number
+  processing: string | null
+  queue?: string[]
+}
+
+export interface OAuthSessionView {
+  ok: boolean
+  sessionId: string
+  provider: string
+  label: string
+  mode: 'pkce' | 'device'
+  status: 'pending' | 'completed' | 'failed' | 'canceled' | 'not_found'
+  authUrl?: string
+  callbackUrl?: string
+  userCode?: string
+  verificationUri?: string
+  interval?: number
+  upstreamId?: string
+  accountHint?: string
+  error?: string
+}
+
+export interface QuotaProbeResult {
+  accountId: string
+  accountName: string
+  ok: boolean
+  status: number
+  latencyMs: number
+  balanceUsd?: number
+  hasBalance?: boolean
+  remainingTokens?: number
+  limitTokens?: number
+  remainingRequests?: number
+  quotaNote?: string
+  probedAt: number
+  error?: string
+}
+
 export interface GwSimulationResult {
   complexity: number
   tier: GwModelTier
@@ -629,6 +759,26 @@ export interface ApiClient {
   constraintsDelete(id: string): Promise<any>
   constraintsAgent(agentId: string): Promise<any[]>
   constraintsValidate(agentId: string, context: any): Promise<any>
+  constraintsViolations(limit?: number): Promise<ViolationRecord[]>
+  wireAgentToGateway(agentId: string, modelOrGroup?: string): Promise<AgentApplyResult>
+  listAgentBackups(agentId: string): Promise<AgentBackupInfo[]>
+  restoreAgentBackup(agentId: string, backupPath?: string): Promise<AgentApplyResult>
+  gwDiscoverAuths(): Promise<DiscoveredAuth[]>
+  gwImportAuth(sourceId: string, group?: string): Promise<any>
+  gwOAuthStart(spec: Record<string, any>): Promise<OAuthSessionView>
+  gwOAuthStatus(sessionId: string): Promise<OAuthSessionView>
+  gwOAuthComplete(sessionId: string, codeOrUrl: string): Promise<OAuthSessionView>
+  gwOAuthCancel(sessionId: string): Promise<OAuthSessionView>
+  gwRefreshAuths(): Promise<{ ok: boolean; refreshed: number; items: any[] }>
+  gwProbeAccounts(accountId?: string): Promise<QuotaProbeResult[]>
+  libraryGet(): Promise<LibraryState>
+  librarySaveMcp(mcp: LibraryMCP): Promise<{ ok: boolean; library?: LibraryState; error?: string }>
+  libraryDeleteMcp(name: string): Promise<{ ok: boolean; library?: LibraryState; error?: string }>
+  librarySyncMcp(mcp: LibraryMCP, agentIds: string[]): Promise<AgentApplyResult[]>
+  libraryWireHub(agentIds: string[]): Promise<AgentApplyResult[]>
+  librarySyncInstructions(agentIds: string[], content: string): Promise<AgentApplyResult[]>
+  memoryList(prefix?: string): Promise<MemoryEntry[]>
+  memoryDelete(key: string): Promise<boolean>
   // 信任度评分
   trustScores(): Promise<any[]>
   trustAgent(agentId: string): Promise<any>

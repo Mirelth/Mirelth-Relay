@@ -69,16 +69,113 @@ func genericDefinitions() []genericDef {
 			id: "cursor", name: "Cursor", vendor: "Anysphere", kind: "ide", color: "#a3a3a3",
 			probes: []string{
 				filepath.Join(home, ".cursor"),
-				filepath.Join(home, "Library/Application Support/Cursor"),
+				filepath.Join(appDataDir(), "Cursor"),
 			},
-			installProbes: appPaths("Cursor.app"),
+			installProbes: desktopAppPaths([]string{"Cursor.app"}, []string{"cursor/Cursor.exe", "Cursor/Cursor.exe"}),
 			installBins:   []string{"cursor"},
 			configPaths:   []string{filepath.Join(home, ".cursor/mcp.json")},
 			dataDirs: [][2]string{
 				{filepath.Join(home, ".cursor/extensions"), "扩展"},
-				{filepath.Join(home, "Library/Application Support/Cursor/User"), "用户数据"},
+				{filepath.Join(appDataDir(), "Cursor/User"), "用户数据"},
 			},
+			skillsDirs:   []string{filepath.Join(home, ".cursor/skills")},
 			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(home, ".cursor/mcp.json"), root: "mcpServers"}},
+		},
+		{
+			id: "kiro", name: "Kiro", vendor: "AWS", kind: "ide", color: "#9333ea",
+			probes:        []string{filepath.Join(home, ".kiro"), filepath.Join(appDataDir(), "Kiro")},
+			installProbes: desktopAppPaths([]string{"Kiro.app"}, []string{"Kiro/Kiro.exe"}),
+			installBins:   []string{"kiro", "kiro-cli"},
+			configPaths:   []string{filepath.Join(home, ".kiro/settings/mcp.json")},
+			dataDirs: [][2]string{
+				{filepath.Join(home, ".kiro"), "配置与技能"},
+				{filepath.Join(appDataDir(), "Kiro"), "应用数据"},
+			},
+			skillsDirs:   []string{filepath.Join(home, ".kiro/skills")},
+			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(home, ".kiro/settings/mcp.json"), root: "mcpServers"}},
+		},
+		{
+			id: "copilot-cli", name: "GitHub Copilot CLI", vendor: "GitHub", kind: "cli", color: "#38bdf8",
+			probes:      []string{filepath.Join(home, ".copilot"), filepath.Join(home, ".config/github-copilot")},
+			installBins: []string{"copilot", "github-copilot-cli"},
+			configPaths: []string{filepath.Join(home, ".copilot/config.json"), filepath.Join(home, ".copilot/mcp-config.json")},
+			dataDirs: [][2]string{
+				{filepath.Join(home, ".copilot"), "数据目录"},
+				{filepath.Join(home, ".config/github-copilot"), "凭证与配置"},
+			},
+			skillsDirs:   []string{filepath.Join(home, ".copilot/skills")},
+			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(home, ".copilot/mcp-config.json"), root: "mcpServers"}},
+		},
+		{
+			id: "antigravity", name: "Antigravity", vendor: "Google", kind: "ide", color: "#4285f4",
+			probes:        []string{filepath.Join(home, ".gemini/antigravity")},
+			installProbes: desktopAppPaths([]string{"Antigravity.app"}, []string{"Antigravity/Antigravity.exe"}),
+			installBins:   []string{"agy"},
+			configPaths:   []string{filepath.Join(home, ".gemini/antigravity/mcp_config.json")},
+			dataDirs: [][2]string{
+				{filepath.Join(home, ".gemini/antigravity"), "数据目录"},
+				{filepath.Join(home, ".agents/skills"), "共享技能"},
+			},
+			skillsDirs: []string{
+				filepath.Join(home, ".agents/skills"),
+				filepath.Join(home, ".gemini/antigravity/skills"),
+			},
+			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(home, ".gemini/antigravity/mcp_config.json"), root: "mcpServers"}},
+		},
+		{
+			id: "windsurf", name: "Windsurf", vendor: "Codeium", kind: "ide", color: "#06b6d4",
+			probes:        []string{filepath.Join(home, ".codeium/windsurf"), filepath.Join(appDataDir(), "Windsurf")},
+			installProbes: desktopAppPaths([]string{"Windsurf.app"}, []string{"Windsurf/Windsurf.exe"}),
+			installBins:   []string{"windsurf"},
+			configPaths:   []string{filepath.Join(home, ".codeium/windsurf/mcp_config.json"), filepath.Join(home, ".codeium/windsurf/settings.json")},
+			dataDirs:      [][2]string{{filepath.Join(home, ".codeium/windsurf"), "数据目录"}},
+			skillsDirs:    []string{filepath.Join(home, ".codeium/windsurf/skills")},
+			mcpJSONPaths:  []genericMcpSource{{path: filepath.Join(home, ".codeium/windsurf/mcp_config.json"), root: "mcpServers"}},
+		},
+		{
+			id: "cline", name: "Cline", vendor: "Cline Bot", kind: "extension", color: "#14b8a6",
+			probes:       []string{filepath.Join(vscodeUserDir(), "globalStorage/saoudrizwan.claude-dev")},
+			configPaths:  []string{filepath.Join(vscodeUserDir(), "globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json")},
+			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(vscodeUserDir(), "globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"), root: "mcpServers"}},
+		},
+		{
+			id: "roo-code", name: "Roo Code", vendor: "Roo Code", kind: "extension", color: "#8b5cf6",
+			probes:       []string{filepath.Join(vscodeUserDir(), "globalStorage/rooveterinaryinc.roo-cline")},
+			configPaths:  []string{filepath.Join(vscodeUserDir(), "globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json")},
+			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(vscodeUserDir(), "globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json"), root: "mcpServers"}},
+		},
+		{
+			id: "continue", name: "Continue", vendor: "Continue", kind: "extension", color: "#f43f5e",
+			probes:       []string{filepath.Join(home, ".continue")},
+			configPaths:  []string{filepath.Join(home, ".continue/config.json")},
+			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(home, ".continue/config.json"), root: "mcpServers"}},
+		},
+		{
+			id: "aider", name: "Aider", vendor: "Aider", kind: "cli", color: "#10b981",
+			probes:      []string{filepath.Join(home, ".aider.conf.yml")},
+			installBins: []string{"aider"},
+			configPaths: []string{filepath.Join(home, ".aider.conf.yml")},
+		},
+		{
+			id: "zed", name: "Zed", vendor: "Zed Industries", kind: "ide", color: "#3b82f6",
+			probes:        []string{filepath.Dir(zedConfigPath())},
+			installProbes: desktopAppPaths([]string{"Zed.app"}, []string{"Zed/Zed.exe"}),
+			installBins:   []string{"zed"},
+			configPaths:   []string{zedConfigPath()},
+			mcpJSONPaths:  []genericMcpSource{{path: zedConfigPath(), root: "context_servers"}},
+		},
+		{
+			id: "goose", name: "Goose", vendor: "Block", kind: "cli", color: "#eab308",
+			probes:      []string{filepath.Dir(gooseConfigPath())},
+			installBins: []string{"goose"},
+			configPaths: []string{gooseConfigPath()},
+		},
+		{
+			id: "qwen-code", name: "Qwen Code", vendor: "Alibaba", kind: "cli", color: "#7c3aed",
+			probes:       []string{filepath.Join(home, ".qwen")},
+			installBins:  []string{"qwen"},
+			configPaths:  []string{filepath.Join(home, ".qwen/settings.json")},
+			mcpJSONPaths: []genericMcpSource{{path: filepath.Join(home, ".qwen/settings.json"), root: "mcpServers"}},
 		},
 	}
 }
@@ -143,10 +240,8 @@ func (s genericScanner) Scan() AgentSnapshot {
 
 	for _, dir := range def.projectDirs {
 		for _, d := range listDirs(dir) {
-			// Claude Code 把 /Users/new/x 编码成 -Users-new-x
-			decoded := filepath.Base(d)
-			if strings.HasPrefix(decoded, "-") {
-				snap.ProjectDirs = append(snap.ProjectDirs, strings.ReplaceAll(decoded, "-", "/"))
+			if decoded := decodeEncodedProjectDir(filepath.Base(d)); decoded != "" {
+				snap.ProjectDirs = append(snap.ProjectDirs, decoded)
 			}
 		}
 	}

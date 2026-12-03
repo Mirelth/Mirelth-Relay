@@ -86,10 +86,11 @@ func (hubScanner) Scan() AgentSnapshot {
 type traeScanner struct{}
 
 func (traeScanner) Meta() ScannerMeta {
+	installs := desktopAppPaths([]string{"Trae CN.app"}, []string{"Trae CN/Trae CN.exe"})
 	return ScannerMeta{
 		ID: "trae-cn", Name: "Trae CN", Vendor: "ByteDance", Kind: "ide", Color: "#ef4444",
-		Probes:        []string{filepath.Join(homeDir(), ".trae-cn"), "/Applications/Trae CN.app"},
-		InstallProbes: appPaths("Trae CN.app"),
+		Probes:        append([]string{filepath.Join(homeDir(), ".trae-cn")}, installs...),
+		InstallProbes: installs,
 	}
 }
 
@@ -101,7 +102,7 @@ func (traeScanner) Scan() AgentSnapshot {
 	if !detected {
 		return snap
 	}
-	snap.Info.Version = readAppBundleVersion("/Applications/Trae CN.app")
+	snap.Info.Version = readAppVersion(meta.InstallProbes...)
 	snap.Configs = configFiles([]string{
 		filepath.Join(home, "skill-config.json"),
 		filepath.Join(home, "argv.json"),
@@ -111,7 +112,7 @@ func (traeScanner) Scan() AgentSnapshot {
 		{filepath.Join(home, "extensions"), "扩展"},
 		{filepath.Join(home, "mcps"), "MCP 服务"},
 		{filepath.Join(home, "memory"), "记忆库"},
-		{filepath.Join(homeDir(), "Library/Application Support/Trae CN/User"), "编辑器用户数据"},
+		{filepath.Join(appDataDir(), "Trae CN/User"), "编辑器用户数据"},
 	})
 
 	// 内置技能：builtin_skills/<name>/skill.json（注意：这里是 json，不是 SKILL.md）
@@ -194,7 +195,7 @@ func (codebuddyScanner) Meta() ScannerMeta {
 			filepath.Join(homeDir(), ".codebuddy"),
 			filepath.Join(homeDir(), ".codebuddycn"),
 		},
-		InstallProbes: appPaths("CodeBuddy CN.app", "CodeBuddy.app"),
+		InstallProbes: desktopAppPaths([]string{"CodeBuddy CN.app", "CodeBuddy.app"}, []string{"CodeBuddy CN/CodeBuddy CN.exe", "CodeBuddy/CodeBuddy.exe"}),
 	}
 }
 
@@ -234,10 +235,11 @@ func (codebuddyScanner) Scan() AgentSnapshot {
 type workbuddyScanner struct{}
 
 func (workbuddyScanner) Meta() ScannerMeta {
+	installs := desktopAppPaths([]string{"WorkBuddy.app"}, []string{"WorkBuddy/WorkBuddy.exe"})
 	return ScannerMeta{
 		ID: "workbuddy", Name: "WorkBuddy", Vendor: "Tencent", Kind: "desktop", Color: "#10b981",
-		Probes:        []string{filepath.Join(homeDir(), ".workbuddy"), "/Applications/WorkBuddy.app"},
-		InstallProbes: appPaths("WorkBuddy.app"),
+		Probes:        append([]string{filepath.Join(homeDir(), ".workbuddy")}, installs...),
+		InstallProbes: installs,
 	}
 }
 
@@ -249,7 +251,7 @@ func (workbuddyScanner) Scan() AgentSnapshot {
 	if !detected {
 		return snap
 	}
-	snap.Info.Version = readAppBundleVersion("/Applications/WorkBuddy.app")
+	snap.Info.Version = readAppVersion(meta.InstallProbes...)
 
 	// 配置：JSON 解析失败但文件存在时，标记存在但摘要留空（不猜内容）
 	for _, p := range []string{filepath.Join(home, "settings.json"), filepath.Join(home, ".mcp.json")} {
@@ -345,10 +347,11 @@ func workbuddyUsage(dbPath string) ([]UsageRecord, []string) {
 type agnesScanner struct{}
 
 func (agnesScanner) Meta() ScannerMeta {
+	installs := desktopAppPaths([]string{"AgnesCode.app"}, []string{"AgnesCode/AgnesCode.exe"})
 	return ScannerMeta{
 		ID: "agnes", Name: "AgnesCode", Vendor: "Agnes", Kind: "desktop", Color: "#ec4899",
-		Probes:        []string{filepath.Join(homeDir(), ".agnes"), "/Applications/AgnesCode.app"},
-		InstallProbes: appPaths("AgnesCode.app"),
+		Probes:        append([]string{filepath.Join(homeDir(), ".agnes")}, installs...),
+		InstallProbes: installs,
 	}
 }
 
@@ -360,7 +363,7 @@ func (agnesScanner) Scan() AgentSnapshot {
 	if !detected {
 		return snap
 	}
-	snap.Info.Version = readAppBundleVersion("/Applications/AgnesCode.app")
+	snap.Info.Version = readAppVersion(meta.InstallProbes...)
 
 	configPath := filepath.Join(home, "config/config.yaml")
 	config := readYAML(configPath)

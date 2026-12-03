@@ -34,6 +34,12 @@ type Trace = {
   cacheWrite: number
   reasoning: number
   upBytes: number
+  protocol?: string
+  group?: string
+  upstreamModel?: string
+  affinityHit?: boolean
+  privacyMasks?: number
+  constraintNote?: string
   error?: string
   attempts: Attempt[]
 }
@@ -41,6 +47,7 @@ type Trace = {
 type Account = {
   id: string
   name: string
+  kind?: string
   group: string
   models: string[] | null
   enabled: boolean
@@ -49,6 +56,20 @@ type Account = {
   inflight: number
   coolingForMs: number
   authFailed: boolean
+  authSource?: string
+  authExpiresAt?: number
+  remainingTokens?: number
+  limitTokens?: number
+  remainingRequests?: number
+  quotaLimitTokens?: number
+  quotaLimitUsd?: number
+  todayTokens?: number
+  todayCostUsd?: number
+  balanceUsd?: number
+  hasBalance?: boolean
+  quotaNote?: string
+  lastProbedAt?: number
+  probeStatus?: string
   consecutiveFails: number
   lastServedAt: number
   lastStatus: number
@@ -101,6 +122,7 @@ export default function TracePage(): React.JSX.Element {
   const [accounts, setAccounts] = useState<Account[]>([])
   const [traces, setTraces] = useState<Trace[]>([])
   const [expanded, setExpanded] = useState<string>('')
+  const [probing, setProbing] = useState(false)
 
   const load = useCallback(async () => {
     const [s, a, t] = await Promise.all([
@@ -112,6 +134,16 @@ export default function TracePage(): React.JSX.Element {
     setAccounts(Array.isArray(a) ? a : [])
     setTraces(Array.isArray(t) ? t : [])
   }, [])
+
+  const probeAll = async (): Promise<void> => {
+    setProbing(true)
+    try {
+      await window.api.gwProbeAccounts('')
+      await load()
+    } finally {
+      setProbing(false)
+    }
+  }
 
   useEffect(() => {
     void load()
@@ -133,7 +165,17 @@ export default function TracePage(): React.JSX.Element {
         <Stat label="平均首字延迟" value={fmtMs(stats?.avgTtftMs || 0)} hint={`平均总耗时 ${fmtMs(stats?.avgMs || 0)}`} />
       </div>
 
-      <Card title="账号面板" extra="冷却状态实时更新 · 成败数取自近 1 小时">
+      <Card
+        title="账号面板"
+        extra={
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+            <span>冷却状态实时更新 · 成败数取自近 1 小时</span>
+            <button style={{ ...btnStyle, padding: '3px 9px', fontSize: 11.5 }} disabled={probing} onClick={() => void probeAll()}>
+              {probing ? '探测中…' : '立即探测额度'}
+            </button>
+          </span>
+        }
+      >
         {accounts.length === 0 ? (
           <Empty>尚未配置上游账号，先在「网关」页添加上游</Empty>
         ) : (
@@ -142,6 +184,7 @@ export default function TracePage(): React.JSX.Element {
               <tr>
                 <th style={thStyle}>账号</th>
                 <th style={thStyle}>状态</th>
+                <th style={thStyle}>协议 / 配额与用量</th>
                 <th style={thStyle}>近 1 小时</th>
                 <th style={thStyle}>并发</th>
                 <th style={thStyle}>最近服务</th>
@@ -154,7 +197,14 @@ export default function TracePage(): React.JSX.Element {
                 return (
                   <tr key={a.id}>
                     <td style={tdStyle}>
-                      <div style={{ fontWeight: 600 }}>{a.name || a.id}</div>
+                      <div style={{ fontWeight: 600 }}>
+                        {a.name || a.id}
+                        {a.authSource && (
+                          <span style={{ marginLeft: 6, fontSize: 10.5, color: 'var(--accent)', fontWeight: 500 }}>
+                            OAuth:{a.authSource}
+                          </span>
+                        )}
+                      </div>
                       <div style={{ color: 'var(--muted)', fontSize: 11 }}>
                         {(a.models || []).join(' / ') || '通配模型'}
                         {a.group ? ` · ${a.group}` : ''} · 权重 {a.weight}
@@ -162,6 +212,29 @@ export default function TracePage(): React.JSX.Element {
                     </td>
                     <td style={tdStyle}>
                       <Badge text={state.text} color={state.color} />
+                    </td>
+                    <td style={tdStyle}>
+                      <div style={{ fontSize: 11.5 }}>
+                        {a.kind || 'openai'}
+                        {a.hasBalance && (
+                          <span style={{ marginLeft: 6, color: 'var(--ok)', fontWeight: 600 }}>
+                            ${(a.balanceUsd || 0).toFixed(2)}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ color: 'var(--muted)', fontSize: 11 }}>
+                        今日 {fmtNum(a.todayTokens || 0)} tok
+                        {a.todayCostUsd ? ` / $${a.todayCostUsd.toFixed(3)}` : ''}
+                        {a.quotaLimitTokens ? ` · 上限 ${fmtNum(a.quotaLimitTokens)}` : ''}
+                        {typeof a.remainingTokens === 'number' && a.limitTokens
+                          ? ` · 剩余 ${fmtNum(a.remainingTokens)}/${fmtNum(a.limitTokens)}`
+                          : ''}
+                      </div>
+                      {a.quotaNote && (
+                        <div style={{ color: a.probeStatus === 'ok' ? 'var(--ok)' : 'var(--warn)', fontSize: 10.5 }}>
+                          {a.quotaNote}
+                        </div>
+                      )}
                     </td>
                     <td style={tdStyle}>
                       <span style={{ color: 'var(--ok)' }}>{fmtNum(a.okCount)}</span>
@@ -222,7 +295,21 @@ export default function TracePage(): React.JSX.Element {
                     >
                       <td style={tdStyle}>{fmtTime(t.ts)}</td>
                       <td style={tdStyle}>{t.agent || '—'}</td>
-                      <td style={tdStyle}>{t.model || '—'}</td>
+                      <td style={tdStyle}>
+                        <div>{t.model || '—'}</div>
+                        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 2 }}>
+                          {t.protocol && <Badge text={t.protocol} color="#60a5fa" />}
+                          {t.group && <Badge text={`grp:${t.group}`} color="#a78bfa" />}
+                          {t.upstreamModel && t.upstreamModel !== t.model && (
+                            <Badge text={`→ ${t.upstreamModel}`} color="#94a3b8" />
+                          )}
+                          {t.affinityHit && <Badge text="粘性" color="#34d399" />}
+                          {typeof t.privacyMasks === 'number' && t.privacyMasks > 0 && (
+                            <Badge text={`脱敏 ${t.privacyMasks}`} color="#f59e0b" />
+                          )}
+                          {t.constraintNote && <Badge text="约束" color="#f87171" />}
+                        </div>
+                      </td>
                       <td style={tdStyle}>
                         <Badge text={t.status ? String(t.status) : '失败'} color={color} />
                       </td>
@@ -239,10 +326,20 @@ export default function TracePage(): React.JSX.Element {
                         <td colSpan={8} style={{ ...tdStyle, whiteSpace: 'normal', background: 'var(--panel-2)' }}>
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                             <div style={{ color: 'var(--muted)', fontSize: 11.5 }}>
-                              {t.endpoint} · 首字节 {fmtMs(t.firstByteMs)} · 流式时长 {fmtMs(t.flowMs)} ·
-                              上游 {fmtNum(t.upBytes)} 字节
+                              {t.endpoint}
+                              {t.protocol ? ` · 协议 ${t.protocol}` : ''}
+                              {t.group ? ` · 路由组 ${t.group}` : ''}
+                              {t.upstreamModel && t.upstreamModel !== t.model ? ` · 映射模型 ${t.upstreamModel}` : ''}
+                              {t.affinityHit ? ' · 命中会话粘性' : ''}
+                              {typeof t.privacyMasks === 'number' && t.privacyMasks > 0 ? ` · Privacy Shield 脱敏 ${t.privacyMasks} 处` : ''}
+                              {' · '}首字节 {fmtMs(t.firstByteMs)} · 流式时长 {fmtMs(t.flowMs)} · 上游 {fmtNum(t.upBytes)} 字节
                               {t.error ? ` · ${t.error}` : ''}
                             </div>
+                            {t.constraintNote && (
+                              <div style={{ color: '#f87171', fontSize: 11.5 }}>
+                                约束规则提示：{t.constraintNote}
+                              </div>
+                            )}
                             {(t.attempts || []).map((a) => (
                               <div
                                 key={`${t.id}-${a.index}`}

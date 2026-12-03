@@ -9,10 +9,12 @@ import (
 // 用量来自它自己的 sqlite（model_usage 表），只有真实数据，不做估算。
 
 func zcodeMeta() ScannerMeta {
+	installs := desktopAppPaths([]string{"ZCode.app"}, []string{"ZCode/ZCode.exe"})
+	probes := append([]string{filepath.Join(homeDir(), ".zcode")}, installs...)
 	return ScannerMeta{
 		ID: "zcode", Name: "ZCode", Vendor: "Zhipu AI", Kind: "desktop", Color: "#6366f1",
-		Probes:        []string{filepath.Join(homeDir(), ".zcode"), "/Applications/ZCode.app"},
-		InstallProbes: appPaths("ZCode.app"),
+		Probes:        probes,
+		InstallProbes: installs,
 	}
 }
 
@@ -23,13 +25,19 @@ func (zcodeScanner) Meta() ScannerMeta { return zcodeMeta() }
 func (zcodeScanner) Scan() AgentSnapshot {
 	meta := zcodeMeta()
 	home := homeDir()
-	detected := exists(meta.Probes[0]) || exists(meta.Probes[1])
+	detected := false
+	for _, p := range meta.Probes {
+		if exists(p) {
+			detected = true
+			break
+		}
+	}
 	snap := emptySnapshot(meta, detected)
 	if !detected {
 		return snap
 	}
 
-	snap.Info.Version = readAppBundleVersion("/Applications/ZCode.app")
+	snap.Info.Version = readAppVersion(meta.InstallProbes...)
 	snap.Configs = configFiles([]string{
 		filepath.Join(home, ".zcode/v2/config.json"),
 		filepath.Join(home, ".zcode/v2/setting.json"),

@@ -3,9 +3,47 @@ package main
 import (
 	"encoding/csv"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+var uiSettingsMu sync.Mutex
+
+func uiSettingsPath() string { return filepath.Join(configDir(), "ui-settings.json") }
+
+func getUISetting(key string) any {
+	if strings.TrimSpace(key) == "" {
+		return nil
+	}
+	uiSettingsMu.Lock()
+	defer uiSettingsMu.Unlock()
+	b, err := os.ReadFile(uiSettingsPath())
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return nil
+	}
+	return m[key]
+}
+
+func setUISetting(key string, val any) {
+	if strings.TrimSpace(key) == "" {
+		return
+	}
+	uiSettingsMu.Lock()
+	defer uiSettingsMu.Unlock()
+	m := map[string]any{}
+	if b, err := os.ReadFile(uiSettingsPath()); err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	m[key] = val
+	_ = writeJSONList(uiSettingsPath(), m)
+}
 
 // Invoke 是旧前端 window.api 的统一入口：所有历史 IPC channel 都路由到这里。
 // 已迁移到网关口径的能力返回真实数据，其余旧模块返回安全空值，保证页面不崩。
@@ -43,9 +81,10 @@ func (a *App) Invoke(channel, rawArgs string) string {
 		// 内容由前端适配层生成并触发浏览器下载，这里只回执。
 		return toJSON(map[string]any{"ok": true, "canceled": false})
 	case "settings:get":
-		return "null"
+		return toJSON(getUISetting(str(0)))
 	case "settings:set":
-		return "null"
+		setUISetting(str(0), arg(1))
+		return toJSON(true)
 	// ---------- 任务 / 队列 ----------
 	case "tasks:list":
 		return a.ListTasks()
@@ -92,6 +131,9 @@ func (a *App) Invoke(channel, rawArgs string) string {
 		return a.AgentConstraints(str(0))
 	case "constraints:validate":
 		return a.ValidateConstraints(str(0), rawArg(arg(1)))
+	case "constraints:violations":
+		limit := int(intOf(arg(0)))
+		return a.ListConstraintViolations(limit)
 	case "trust:scores":
 		return a.TrustScores()
 	case "trust:agent":
@@ -146,6 +188,37 @@ func (a *App) Invoke(channel, rawArgs string) string {
 		return a.CreateHook(hookInput(arg(0)))
 	case "hooks:delete":
 		return a.DeleteHook(str(0))
+	case "skills:copyTargets":
+		return a.ListSkillCopyTargets()
+	case "skills:copy":
+		overwrite, _ := arg(2).(bool)
+		return a.CopySkill(str(0), stringSlice(arg(1)), overwrite)
+	case "library:get":
+		return a.GetLibrary()
+	case "library:saveMcp":
+		return a.SaveLibraryMCP(rawArg(arg(0)))
+	case "library:deleteMcp":
+		return a.DeleteLibraryMCP(str(0))
+	case "library:syncMcp":
+		return a.SyncMcpToAgents(rawArg(arg(0)), stringSlice(arg(1)))
+	case "library:wireHub":
+		return a.WireRelayMcpHub(stringSlice(arg(0)))
+	case "library:syncInstructions":
+		return a.SyncInstructionsToAgents(stringSlice(arg(0)), str(1))
+	case "memory:list":
+		if a.store == nil {
+			return "[]"
+		}
+		list, err := a.store.MemoryList(str(0))
+		if err != nil {
+			return "[]"
+		}
+		return toJSON(list)
+	case "memory:delete":
+		if a.store == nil {
+			return "false"
+		}
+		return toJSON(a.store.MemoryDelete(str(0)) == nil)
 	case "models:list":
 		return a.ListModelProfiles()
 	case "models:save":
@@ -158,36 +231,89 @@ func (a *App) Invoke(channel, rawArgs string) string {
 		return a.ApplyModelProfile(str(0), stringSlice(arg(1)), rawArg(arg(2)))
 	case "models:catalog":
 		return a.FetchModelCatalog(str(0), str(1), str(2))
+	case "models:wireGateway":
+		return a.WireAgentToGateway(str(0), str(1))
+	case "models:backups":
+		return a.ListAgentBackups(str(0))
+	case "models:restoreBackup":
+		return a.RestoreAgentBackup(str(0), str(1))
 	case "pricing:get":
+		cfg := a.configSnapshot()
 		prices := []map[string]any{}
-		for model, p := range a.cfg.Prices {
+		for model, p := range cfg.Prices {
 			prices = append(prices, map[string]any{
 				"model": model, "currency": "USD", "input": p.Input,
 				"output": p.Output, "cacheRead": p.CacheRead, "cacheWrite": p.CacheWrite,
 			})
 		}
-		return toJSON(map[string]any{"prices": prices, "rateUsdCny": a.cfg.RateUSDCNY})
+		return toJSON(map[string]any{"prices": prices, "rateUsdCny": cfg.RateUSDCNY})
 	case "pricing:save":
 		if raw, ok := arg(0).(map[string]any); ok {
 			if rate, ok := raw["rateUsdCny"].(float64); ok && rate > 0 {
-				a.cfg.RateUSDCNY = rate
-				_ = a.cfg.save()
+				a.mu.Lock()
+				next := a.cfg.clone()
+				next.RateUSDCNY = rate
+				_ = next.save()
+				a.cfg = next
+				a.mu.Unlock()
 			}
 		}
 		return "null"
 	case "pricing:reset":
-		a.cfg.Prices = defaultPrices()
-		a.cfg.RateUSDCNY = 7.2
-		_ = a.cfg.save()
+		a.mu.Lock()
+		next := a.cfg.clone()
+		next.Prices = defaultPrices()
+		next.RateUSDCNY = 7.2
+		_ = next.save()
+		a.cfg = next
+		a.mu.Unlock()
 		return "null"
 	case "gw:get":
+		cfg := a.configSnapshot()
+		models := []map[string]any{
+			{"id": "*", "name": "* (全局网关)", "enabled": true},
+		}
+		seen := map[string]bool{"*": true}
+		for _, u := range cfg.Upstreams {
+			if !u.Enabled {
+				continue
+			}
+			for _, m := range u.servedModels() {
+				if m != "" && !seen[m] {
+					seen[m] = true
+					models = append(models, map[string]any{"id": m, "name": m + " (" + u.Name + ")", "enabled": true})
+				}
+			}
+		}
+		for _, grp := range cfg.Groups {
+			if grp.Enabled && grp.Pattern != "" && !seen[grp.Pattern] {
+				seen[grp.Pattern] = true
+				models = append(models, map[string]any{"id": grp.Pattern, "name": "路由组: " + grp.Name, "enabled": true})
+			}
+		}
 		return toJSON(map[string]any{
-			"name": "Relay", "port": a.cfg.Port, "running": gatewayAddr(a.gw) != "",
+			"name": "Relay", "port": cfg.Port, "running": gatewayAddr(a.gw) != "",
 			"endpoint": gatewayAddr(a.gw), "autoStart": true,
-			"key": maskKey(a.cfg.APIKey), "models": []any{},
+			"key": maskKey(cfg.APIKey), "models": models,
 		})
 	case "gw:logs":
 		return "[]"
+	case "gw:discoverAuths":
+		return a.DiscoverLocalAuths()
+	case "gw:importAuth":
+		return a.ImportLocalAuth(str(0), str(1))
+	case "gw:oauthStart":
+		return a.StartOAuthLogin(rawArg(arg(0)))
+	case "gw:oauthStatus":
+		return a.GetOAuthLoginStatus(str(0))
+	case "gw:oauthComplete":
+		return a.CompleteOAuthLogin(str(0), str(1))
+	case "gw:oauthCancel":
+		return a.CancelOAuthLogin(str(0))
+	case "gw:refreshAuths":
+		return a.RefreshAllAuths()
+	case "gw:probeAccounts":
+		return a.ProbeGatewayAccounts(str(0))
 	case "gw:revealKey":
 		return a.RevealKey()
 	case "gw:regenKey":
@@ -230,9 +356,9 @@ var arrayChannels = map[string]bool{
 	"mcp:checkAll": true, "git:commits": true, "models:list": true, "models:appliers": true,
 	"hooks:list": true, "hooks:targets": true, "skills:copyTargets": true,
 	"teamRepo:skills": true, "teamRepo:rules": true, "tasks:list": true,
-	"tasks:ready": true, "queue:taskIds": true, "constraints:list": true,
+	"tasks:ready": true, "queue:taskIds": true, "constraints:list": true, "constraints:violations": true,
 	"trust:scores": true, "trust:rank": true, "trust:frictionStats": true,
-	"models:catalog": true, "agents:detail": false,
+	"models:catalog": true, "models:backups": true, "agents:detail": false, "gw:discoverAuths": true, "gw:probeAccounts": true, "memory:list": true,
 }
 
 var objectChannels = map[string]string{

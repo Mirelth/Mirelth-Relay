@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -67,7 +69,7 @@ func TestConfigMigratesFlatUpstreamsAndKeepsBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(saved), `"schemaVersion": 2`) {
+	if !strings.Contains(string(saved), fmt.Sprintf(`"schemaVersion": %d`, configSchema)) {
 		t.Fatalf("saved config missing schemaVersion: %s", saved)
 	}
 }
@@ -147,6 +149,9 @@ func TestMaskKeyNeverPanics(t *testing.T) {
 
 // 迁移写盘失败时不能把已解析的配置丢掉（否则网关会用空上游 + 新 key 启动，下次保存就覆盖真实配置）。
 func TestConfigMigrationFailureKeepsLoadedConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ignores POSIX chmod 0500 on directories")
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	dir := filepath.Join(home, ".relay")
@@ -179,5 +184,33 @@ func TestConfigMigrationFailureKeepsLoadedConfig(t *testing.T) {
 	}
 	if string(kept) != legacy {
 		t.Fatal("迁移失败时磁盘上的原文件必须原样保留")
+	}
+}
+
+func TestConfigEncryptsSecretsAtRestAndUnsealsOnLoad(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := defaultConfig()
+	cfg.APIKey = "atgw-secret-key-999999999"
+	cfg.Upstreams = []Upstream{{
+		ID: "enc1", Name: "Enc", BaseURL: "https://api.example.com/v1",
+		APIKey: "sk-upstream-secret-888888888", Model: "gpt-4o", Enabled: true,
+	}}
+	if err := cfg.save(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "atgw-secret-key-999999999") || strings.Contains(string(raw), "sk-upstream-secret-888888888") {
+		t.Fatalf("config.json stored secrets in plaintext:\n%s", raw)
+	}
+	loaded, _, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.APIKey != "atgw-secret-key-999999999" || loaded.Upstreams[0].APIKey != "sk-upstream-secret-888888888" {
+		t.Fatalf("secrets failed to unseal: key=%q up=%q", loaded.APIKey, loaded.Upstreams[0].APIKey)
 	}
 }

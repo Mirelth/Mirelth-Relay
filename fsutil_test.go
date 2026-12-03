@@ -281,3 +281,39 @@ func TestReadAppBundleVersionReadsPlist(t *testing.T) {
 		t.Fatalf("missing bundle = %q", got)
 	}
 }
+
+func TestResolveBinWindowsExtensionsAndReadAppVersion(t *testing.T) {
+	dir := t.TempDir()
+	cmdFile := filepath.Join(dir, "my-agent.cmd")
+	if err := os.WriteFile(cmdFile, []byte("@echo off\r\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	got := resolveBin("my-agent")
+	if got == "" {
+		t.Fatalf("resolveBin should find my-agent(.cmd) in %s", dir)
+	}
+
+	appDir := filepath.Join(dir, "DemoApp")
+	writeFile(t, appDir, "resources/app/package.json", `{"name":"demo","version":"2.4.5"}`)
+	if v := readAppVersion(filepath.Join(appDir, "Demo.exe")); v != "" {
+		// Demo.exe doesn't exist so skipped
+		t.Fatalf("missing exe should return empty, got %q", v)
+	}
+	writeFile(t, appDir, "Demo.exe", "MZ")
+	if v := readAppVersion(filepath.Join(appDir, "Demo.exe")); v != "2.4.5" {
+		t.Fatalf("readAppVersion = %q, want 2.4.5", v)
+	}
+}
+
+func TestDecodeEncodedProjectDir(t *testing.T) {
+	if got := decodeEncodedProjectDir("-Users-new-proj"); got != "/Users/new/proj" {
+		t.Fatalf("unix decode = %q", got)
+	}
+	if got := decodeEncodedProjectDir("C--Users-new-proj"); got != "C:/Users/new/proj" {
+		t.Fatalf("windows decode = %q", got)
+	}
+	if got := decodeEncodedProjectDir("plain"); got != "" {
+		t.Fatalf("invalid decode = %q", got)
+	}
+}

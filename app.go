@@ -26,6 +26,17 @@ type App struct {
 
 func NewApp() *App { return &App{} }
 
+// configSnapshot 返回当前配置的只读不可变快照（所有写路径都先 clone 再原子替换指针）。
+func (a *App) configSnapshot() *Config {
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	if cfg == nil {
+		return defaultConfig()
+	}
+	return cfg
+}
+
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	cfg, warning, err := loadConfig()
@@ -34,7 +45,9 @@ func (a *App) startup(ctx context.Context) {
 		cfg = defaultConfig()
 	}
 	a.configWarning = warning
+	a.mu.Lock()
 	a.cfg = cfg
+	a.mu.Unlock()
 
 	st, err := openStore()
 	if err != nil {
@@ -43,9 +56,15 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.store = st
 	a.router = NewRouter(filepath.Join(configDir(), "state.json"))
-	a.gw = newGateway(func() *Config { return a.cfg }, st, a.router)
+	a.gw = newGateway(func() *Config { return a.configSnapshot() }, st, a.router)
+	a.gw.EnableWebUI(a)
 	if err := a.gw.Start(); err != nil {
 		a.startupErr = err.Error()
+	}
+	a.startQueueWorker()
+	a.startAuthRefresher()
+	if a.ctx != nil {
+		a.startTray()
 	}
 	// 启动后后台扫一次：界面先出缓存，扫描完发事件刷新。
 	go func() {
@@ -64,8 +83,14 @@ func (a *App) ShowWindow() {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	a.stopTray()
+	a.stopAuthRefresher()
+	a.stopQueueWorker()
 	if a.gw != nil {
 		a.gw.Stop()
+	}
+	if a.router != nil {
+		a.router.Flush()
 	}
 	if a.store != nil {
 		_ = a.store.Close()
@@ -108,11 +133,12 @@ func (a *App) GetOverview() string {
 	}
 	today := startOfDay().UnixMilli()
 	week := startOfDay().AddDate(0, 0, -6).UnixMilli()
+	rate := a.configSnapshot().RateUSDCNY
 	models := map[string]bool{}
 	for _, r := range rows {
 		o.TotalTokens += r.Total()
 		o.TotalRequests += r.Requests
-		o.EstCostCNY += r.CostUSD * a.cfg.RateUSDCNY
+		o.EstCostCNY += r.CostUSD * rate
 		models[r.Model] = true
 		if r.TS >= today {
 			o.TodayTokens += r.Total()
@@ -133,14 +159,14 @@ func (a *App) GetOverview() string {
 		if p, ok := byDay[key]; ok {
 			p.Tokens += r.Total()
 			p.Requests += r.Requests
-			p.CostCNY += r.CostUSD * a.cfg.RateUSDCNY
+			p.CostCNY += r.CostUSD * rate
 		}
 	}
 	for i := 13; i >= 0; i-- {
 		key := startOfDay().AddDate(0, 0, -i).Format("2006-01-02")
 		o.Series = append(o.Series, *byDay[key])
 	}
-	o.TopModels = topN(aggregate(rows, "model", a.cfg.RateUSDCNY), 8)
+	o.TopModels = topN(aggregate(rows, "model", rate), 8)
 	return toJSON(o)
 }
 
@@ -155,7 +181,7 @@ func (a *App) GetStats(dimension string, days int) string {
 	if err != nil {
 		return "[]"
 	}
-	return toJSON(aggregate(rows, dimension, a.cfg.RateUSDCNY))
+	return toJSON(aggregate(rows, dimension, a.configSnapshot().RateUSDCNY))
 }
 
 func (a *App) GetRecords(limit int) string {
@@ -186,7 +212,7 @@ func (a *App) SaveConfig(raw string) string {
 	a.mu.Lock()
 	old := a.cfg
 	portChanged := old == nil || old.Port != incoming.Port
-	if incoming.APIKey == "" || strings.Contains(incoming.APIKey, "****") {
+	if (incoming.APIKey == "" || strings.Contains(incoming.APIKey, "****")) && old != nil {
 		incoming.APIKey = old.APIKey
 	}
 	for i := range incoming.Upstreams {
@@ -267,7 +293,11 @@ func (a *App) GetGatewayAccounts() string {
 	if a.router == nil || cfg == nil {
 		return "[]"
 	}
-	snap := a.router.Snapshot(cfg)
+	var daily map[string]AccountDailyUsage
+	if a.store != nil {
+		daily = a.store.TodayUsageByAccount()
+	}
+	snap := a.router.SnapshotWithUsage(cfg, daily)
 	if a.store != nil {
 		if stats, err := a.store.AccountAttemptStats(time.Now().Add(-time.Hour).UnixMilli()); err == nil {
 			for i := range snap {
@@ -282,17 +312,17 @@ func (a *App) GetGatewayAccounts() string {
 }
 
 func (a *App) RevealKey() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.cfg.APIKey
+	return a.configSnapshot().APIKey
 }
 
 func (a *App) RegenerateKey() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.cfg.APIKey = newAPIKey()
-	_ = a.cfg.save()
-	return a.cfg.APIKey
+	next := a.cfg.clone()
+	next.APIKey = newAPIKey()
+	_ = next.save()
+	a.cfg = next
+	return next.APIKey
 }
 
 func (a *App) OpenExternal(url string) {
