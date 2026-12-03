@@ -19,6 +19,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Ensure embedded frontend dist placeholder
+        shell: bash
+        run: |
+          mkdir -p frontend/dist
+          if [ ! -f frontend/dist/index.html ]; then
+            printf '<!doctype html><html><head><title>Relay</title></head><body>Relay</body></html>\n' > frontend/dist/index.html
+          fi
       - run: go vet ./...
       - run: go test -race -count=1 ./...
 

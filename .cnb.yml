@@ -16,9 +16,11 @@ main:
           jobs:
             - name: vet
               script: |
+                mkdir -p frontend/dist && [ -f frontend/dist/index.html ] || printf '<!doctype html><html><body>Relay</body></html>\n' > frontend/dist/index.html
                 go vet ./...
             - name: test
               script: |
+                mkdir -p frontend/dist && [ -f frontend/dist/index.html ] || printf '<!doctype html><html><body>Relay</body></html>\n' > frontend/dist/index.html
                 go test -race ./...
         - name: 前端检查
           jobs:
@@ -40,6 +42,7 @@ main:
           jobs:
             - name: vet & test
               script: |
+                mkdir -p frontend/dist && [ -f frontend/dist/index.html ] || printf '<!doctype html><html><body>Relay</body></html>\n' > frontend/dist/index.html
                 go vet ./...
                 go test -race ./...
         - name: 前端检查

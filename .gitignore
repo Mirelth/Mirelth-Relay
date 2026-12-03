@@ -8,7 +8,7 @@ relay.db-*
 node_modules/
 frontend/node_modules/
 frontend/package.json.md5
-frontend/dist/
+frontend/dist/*
 !frontend/dist/.gitkeep
 
 # 编辑器与系统
