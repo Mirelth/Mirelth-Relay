@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -284,14 +285,18 @@ func TestReadAppBundleVersionReadsPlist(t *testing.T) {
 
 func TestResolveBinWindowsExtensionsAndReadAppVersion(t *testing.T) {
 	dir := t.TempDir()
-	cmdFile := filepath.Join(dir, "my-agent.cmd")
-	if err := os.WriteFile(cmdFile, []byte("@echo off\r\n"), 0755); err != nil {
+	binName := "my-agent"
+	if runtime.GOOS == "windows" {
+		binName = "my-agent.cmd"
+	}
+	cmdFile := filepath.Join(dir, binName)
+	if err := os.WriteFile(cmdFile, []byte("#!/bin/sh\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
 	got := resolveBin("my-agent")
 	if got == "" {
-		t.Fatalf("resolveBin should find my-agent(.cmd) in %s", dir)
+		t.Fatalf("resolveBin should find %s in %s", binName, dir)
 	}
 
 	appDir := filepath.Join(dir, "DemoApp")
