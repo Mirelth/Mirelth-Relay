@@ -116,7 +116,6 @@ func readAppVersion(candidates ...string) string {
 			if v := readAppBundleVersion(p); v != "" {
 				return v
 			}
-			continue
 		}
 		dir := p
 		if !isDir(dir) {
